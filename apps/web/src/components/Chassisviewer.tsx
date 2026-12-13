@@ -10,9 +10,16 @@ const supabase = createClient(env.VITE_SUPABASE_URL, env.VITE_SUPABASE_ANON_KEY)
 
 export async function loadChassisParts() {
   const { data, error } = await supabase
-    .from("fb_models").select("name,label,model_url,description").eq("category", "chassis");
-  if (error) console.error(error);
-  return data ?? [];
+    .from("fb_models")
+    .select("name,file_url,description")
+    .eq("category", "chassis");
+  if (error) console.error("fb_models:", error.message);
+  return (data ?? []).map((row) => ({
+    name: row.name,
+    label: row.name.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()),
+    model_url: row.file_url,
+    description: row.description,
+  }));
 }
 
 interface Props {
