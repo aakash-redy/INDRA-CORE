@@ -1,880 +1,1389 @@
-import { useState, useRef, useEffect, useCallback } from "react";
-import {
-  ArrowUp, Copy, Check, Box, Maximize2, Minimize2, ZoomIn, ZoomOut, RotateCw,
-  X, Plus, AlertCircle, Loader2, ChevronDown,
-} from "lucide-react";
-import ChassisViewer, { loadChassisParts } from "./Chassisviewer";
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import cors from 'cors';
+import { GoogleGenerativeAI } from '@google/generative-ai';
+import { createClient } from '@supabase/supabase-js';
+import rateLimit from 'express-rate-limit';
+import dotenv from 'dotenv';
+import helmet from 'helmet';
+import Groq from 'groq-sdk';
+import crypto from 'crypto';
+const RULE_ID_RE = /\b([A-Z]{1,3}\.?\d+(?:\.\d+){1,3})\b/;
+const URL_RE     = /\bhttps?:\/\/\S+/i;
+const CODE_RE    = /```|<code>|function\s*\(|class\s+\w+\s*[{:]/i;
+const ESC_RE     = /\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}/;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TYPES & CONFIG (backend contract unchanged)
-// ─────────────────────────────────────────────────────────────────────────────
-declare global {
-  namespace JSX {
-    interface IntrinsicElements {
-      "model-viewer": any;
+dotenv.config();
+
+// ============================================================================
+// ── 1. CONFIGURATION & STARTUP CHECKS
+// ============================================================================
+
+const requiredEnvVars = [
+  'GEMINI_API_KEY',
+  'NOMIC_API_KEY',
+  'COHERE_API_KEY',
+];
+
+requiredEnvVars.forEach(v => {
+  if (!process.env[v]) throw new Error(`🚨 CRITICAL: Missing ${v} in .env — server cannot start.`);
+});
+
+const app = express();
+app.set('trust proxy', 1);
+
+const PORT = process.env.PORT || 8000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+export const VALID_DOMAINS = [
+  'Chassis', 'Braking', 'Powertrain', 'Safety',
+  'Aerodynamics', 'Electrical', 'General',
+  'Formula Bharat 2027 Full',
+] as const;
+type ValidDomain = typeof VALID_DOMAINS[number];
+
+const CONFIG = {
+  MATCH_THRESHOLD: 0.5,
+  LEARNED_MATCH_THRESHOLD: 0.7,
+  MATCH_COUNT: 7,
+  GRAPH_RELATED_LIMIT: 6,
+  LEARNED_MATCH_COUNT: 3,
+  CACHE_TTL_MS: 60 * 60 * 1000,
+  CACHE_SIMILARITY_THRESHOLD: 0.94,
+  CACHE_MAX_ENTRIES: 500,
+  MAX_MESSAGE_LENGTH: 1000,
+  MIN_MESSAGE_LENGTH: 2,
+  RATE_LIMIT_WINDOW_MS: 60 * 1000,
+  RATE_LIMIT_MAX: IS_PROD ? 15 : 50,
+  ASK_RATE_LIMIT_MAX: IS_PROD ? 10 : 30,
+  BODY_SIZE_LIMIT: '10kb',
+  MODEL_COOLDOWN_MS: 60 * 1000,
+  GEMINI_TIMEOUT_MS: 25_000,
+  RERANK_CHUNK_PREVIEW: 250,
+} as const;
+
+// ── Supabase client — still used for DB queries (not auth) ──────────────────
+const supabase = createClient(
+  process.env.SUPABASE_URL ?? 'http://localhost:54321',
+  process.env.SUPABASE_SERVICE_KEY ?? process.env.SUPABASE_ANON_KEY ?? 'dev-key',
+);
+
+// ============================================================================
+// ── 2. TYPES & INTERFACES
+// ============================================================================
+
+interface CacheEntry {
+  embedding: number[];
+  response: Record<string, unknown>;
+  expiresAt: number;
+}
+
+interface AuthenticatedRequest extends Request {
+  requestId: string;
+  user: {
+    id?: string;
+    email?: string;
+    role?: string;
+  };
+}
+
+interface RuleRelation {
+  target_rule_id: string;
+  relation_type: string;
+  context: string;
+}
+
+interface RuleChunk {
+  rule_id: string;
+  section?: string;
+  content: string;
+  relations_metadata?: RuleRelation[];
+  match_role?: 'explicit_primary' | 'vector_primary' | 'graph_related';
+  similarity: number;
+  rerank_score?: number;
+}
+
+interface RawGraphRuleRow {
+  rule_id: string;
+  section: string;
+  rule_text: string;
+  relations_metadata: RuleRelation[] | null;
+  match_role: 'explicit_primary' | 'vector_primary' | 'graph_related';
+  similarity: number;
+}
+
+interface LearnedChunk {
+  question: string;
+  answer: string;
+  source: string;
+}
+
+interface ModelRecord {
+  id?: number;
+  name?: string;
+  category?: string;
+  description?: string;
+  file_url?: string;
+  file_size_mb?: number;
+  model_rule_tags?: { rule_id: string }[];
+  [key: string]: unknown;
+}
+
+interface CadNodeMatch {
+  rule_id: string;
+  cad_node_name: string;
+  relevance_score?: number;
+}
+
+interface CadKeywordMatch {
+  model_id: number;
+  highlight_meshes: string[];
+  context_meshes: string[];
+}
+
+type QueryIntent = 'dimension' | 'compliance' | 'definition' | 'procedure' | 'general';
+
+// ============================================================================
+// ── 3. MODEL ROSTER INTERFACES
+// ============================================================================
+
+interface ModelSlot {
+  label: string;
+  modelName: string;
+  client: GoogleGenerativeAI;
+  coolUntil: number;
+  quotaHits: number;
+  successCount: number;
+}
+
+interface GroqSlot {
+  label: string;
+  client: Groq;
+  coolUntil: number;
+  quotaHits: number;
+}
+
+// ============================================================================
+// ── 4. IN-MEMORY SEMANTIC CACHE & GARBAGE COLLECTOR
+// ============================================================================
+
+const semanticCache = new Map<string, CacheEntry>();
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length !== b.length) return 0;
+  let dot = 0, magA = 0, magB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot  += a[i] * b[i];
+    magA += a[i] * a[i];
+    magB += b[i] * b[i];
+  }
+  const mag = Math.sqrt(magA) * Math.sqrt(magB);
+  return mag === 0 ? 0 : dot / mag;
+}
+
+function findCacheHit(embedding: number[], domain: string, explicitRuleIds: string[]): Record<string, unknown> | null {
+  const now = Date.now();
+  const rulePrefix = explicitRuleIds.length > 0 ? explicitRuleIds.slice().sort().join(',') : 'none';
+  const expectedPrefix = `${domain}:${rulePrefix}:`;
+
+  for (const [key, entry] of semanticCache.entries()) {
+    if (entry.expiresAt < now) { semanticCache.delete(key); continue; }
+    if (!key.startsWith(expectedPrefix)) continue;
+    if (cosineSimilarity(embedding, entry.embedding) >= CONFIG.CACHE_SIMILARITY_THRESHOLD) {
+      return entry.response;
     }
+  }
+  return null;
+}
+
+function writeCache(
+  embedding: number[],
+  domain: string,
+  explicitRuleIds: string[],
+  response: Record<string, unknown>,
+): void {
+  if (semanticCache.size >= CONFIG.CACHE_MAX_ENTRIES) {
+    const oldestKey = semanticCache.keys().next().value;
+    if (oldestKey) semanticCache.delete(oldestKey);
+    logger.info(`Cache eviction: max entries (${CONFIG.CACHE_MAX_ENTRIES}) reached.`);
+  }
+  const rulePrefix = explicitRuleIds.length > 0 ? explicitRuleIds.slice().sort().join(',') : 'none';
+  const hash = crypto.createHash('sha256').update(JSON.stringify(embedding)).digest('hex').slice(0, 32);
+  const key = `${domain}:${rulePrefix}:${hash}`;
+  semanticCache.set(key, { embedding, response, expiresAt: Date.now() + CONFIG.CACHE_TTL_MS });
+}
+
+export function invalidateCache(domain?: string): number {
+  if (!domain) {
+    const size = semanticCache.size;
+    semanticCache.clear();
+    return size;
+  }
+  const prefix = `${domain}:`;
+  let removed = 0;
+  for (const key of Array.from(semanticCache.keys())) {
+    if (key.startsWith(prefix)) {
+      semanticCache.delete(key);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  let pruned = 0;
+  for (const [key, entry] of semanticCache.entries()) {
+    if (entry.expiresAt < now) { semanticCache.delete(key); pruned++; }
+  }
+  if (pruned > 0) logger.info(`Cache GC pruned ${pruned} expired entries.`);
+}, 10 * 60 * 1000);
+
+// ============================================================================
+// ── 5. LOGGING & UTILITIES
+// ============================================================================
+
+const logger = {
+  info: (msg: string, meta?: Record<string, unknown>) =>
+    console.log(`[INFO]  ${new Date().toISOString()} — ${msg}`, meta ?? ''),
+  warn: (msg: string, meta?: Record<string, unknown>) =>
+    console.warn(`[WARN]  ${new Date().toISOString()} — ${msg}`, meta ?? ''),
+  error: (msg: string, error: unknown, meta?: Record<string, unknown>) =>
+    console.error(`[ERROR] ${new Date().toISOString()} — ${msg}`, {
+      message: error instanceof Error ? error.message : String(error),
+      stack:   error instanceof Error ? error.stack   : undefined,
+      ...meta,
+    }),
+};
+
+async function saveLog(entry: Record<string, unknown>) {
+  try {
+    const { error } = await supabase.from('query_logs').insert(entry);
+    if (error) {
+      logger.error('saveLog DB error', {
+        message: error.message,
+        details: error.details,
+        code: error.code,
+      });
+    }
+  } catch (err) {
+    logger.error('saveLog DB exception', {
+      message: err instanceof Error ? err.message : JSON.stringify(err),
+    });
+  }
+}
+async function saveLearnedPair(
+  question: string,
+  answer: string,
+  domain: string,
+  source = 'user_feedback',
+): Promise<void> {
+  try {
+    const embedding = await embedQuery(question);
+    await supabase.from('sora_learned').insert([{ question, answer, domain, embedding, source }]);
+  } catch (err) {
+    logger.error('saveLearnedPair threw', err);
   }
 }
 
-const getEnvVar = (key: string, fallback = "") => (import.meta as any).env?.[key] || fallback;
-const API_URL = getEnvVar("VITE_API_URL", "http://localhost:8000");
-const MAX_MESSAGE_LENGTH = 1000;
+// ============================================================================
+// ── 6. CORE AI ENGINE — TIMEOUT WRAPPER
+// ============================================================================
 
-interface Citation { rule_id: string; content: string; }
-interface CadNode { rule_id: string; cad_node_name: string; relevance_score?: number; }
-interface ModelMetadata { name: string; category: string; tags: string[]; description?: string; fileSize?: string; cad_nodes?: CadNode[]; }
-interface Message {
-  id: string; role: "user" | "bot" | "error"; text: string; citations?: Citation[];
-  model_url?: string; model_metadata?: ModelMetadata; cad_nodes?: CadNode[];
-  highlight_meshes?: string[]; context_meshes?: string[]; timestamp: number;
-  retryText?: string;
-}
-type IsolationMode = "ghost" | "hidden";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 9 FORMULA BHARAT CHASSIS SUBSYSTEMS (Synced with Supabase fb_models + jsDelivr)
-// ─────────────────────────────────────────────────────────────────────────────
-interface ChassisSubsystem {
-  name: string;
-  label: string;
-  model_url: string;
-  description: string;
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  const timeout = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error(`TIMEOUT: ${label} exceeded ${ms}ms`)), ms)
+  );
+  return Promise.race([promise, timeout]);
 }
 
-const CHASSIS_SUBSYSTEMS: ChassisSubsystem[] = []; // filled from Supabase
+// ============================================================================
+// ── 7. GEMINI GENERATION ENGINE (Primary Key + Backup Key)
+// ============================================================================
 
-const CHASSIS_FULL_DESCRIPTION =
-  "Complete Formula Bharat Spaceframe Chassis (Section T.3 Primary Structure) — 9 compliant structural sub-assemblies.";
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
+const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-const cleanKey = (s: string) => s.toLowerCase().replace(/%20/g, "").replace(/[^a-z0-9]/g, "");
-
-const findMatchingChassisPart = (urlOrName?: string | null): ChassisSubsystem | undefined => {
-  if (!urlOrName) return undefined;
-  const target = cleanKey(urlOrName);
-  return [...CHASSIS_SUBSYSTEMS]
-    .sort((a, b) => b.name.length - a.name.length)
-    .find((s) => target.includes(cleanKey(s.name)));
-};
-
-// Ambient opening animation
-type Floater = { t: string; x: number; y: number; r: number; s: number; o: number; kind: "key" | "code" | "q" | "mark"; m?: boolean };
-const FLOATERS: Floater[] = [
-  { t: "why?", x: 7, y: 16, r: -8, s: 46, o: 0.9, kind: "key", m: true },
-  { t: "when?", x: 62, y: 11, r: 5, s: 42, o: 0.9, kind: "key", m: true },
-  { t: "what()?", x: 3, y: 45, r: -3, s: 36, o: 0.85, kind: "code" },
-  { t: "what?()", x: 74, y: 43, r: 4, s: 36, o: 0.85, kind: "code" },
-  { t: "when?", x: 36, y: 74, r: -5, s: 40, o: 0.9, kind: "key", m: true },
-  { t: "Why is the wall 1.5 mm?", x: 22, y: 29, r: -6, s: 15, o: 0.9, kind: "q", m: true },
-  { t: "Which rule applies here?", x: 66, y: 28, r: 4, s: 15, o: 0.9, kind: "q" },
-  { t: "Is this even legal?", x: 10, y: 62, r: 7, s: 15, o: 0.9, kind: "q", m: true },
-  { t: "Where do I measure from?", x: 62, y: 63, r: -5, s: 15, o: 0.9, kind: "q", m: true },
-  { t: "Does this need a drawing?", x: 44, y: 22, r: 3, s: 14, o: 0.8, kind: "q" },
-  { t: "Who checks this at tech inspection?", x: 18, y: 82, r: -3, s: 14, o: 0.8, kind: "q" },
-  { t: "Minimum or maximum?", x: 70, y: 79, r: 5, s: 14, o: 0.8, kind: "q" },
-  { t: "?", x: 38, y: 14, r: 12, s: 22, o: 0.7, kind: "mark" },
-  { t: "( )", x: 82, y: 71, r: -10, s: 26, o: 0.7, kind: "mark" },
-  { t: "?!", x: 52, y: 56, r: -14, s: 22, o: 0.6, kind: "mark" },
-  { t: "( \\", x: 6, y: 78, r: 8, s: 26, o: 0.7, kind: "mark", m: true },
+// Primary synthesis chain (falls back server-side if any model spikes or 503s)
+const OPENROUTER_SYNTHESIS_MODELS = [
+  'anthropic/claude-haiku-4.5',
+  'google/gemini-2.5-flash',
+  'openai/gpt-4o-mini',
 ];
 
-const motion = (i: number) => ({
-  dur: 9 + ((i * 37) % 7),
-  delay: -0.8 * i,
-  dx: ((i * 53) % 40) - 20,
-  dy: ((i * 29) % 40) - 20,
-  dr: ((i * 11) % 15) - 7,
+// Ultra-fast compression model
+const OPENROUTER_FAST_MODELS = [
+  'google/gemini-2.5-flash-lite',
+  'openai/gpt-4o-mini',
+];
+
+async function callOpenRouter(
+  prompt: string,
+  models: string[],
+  temperature: number,
+  requireJson = false,
+): Promise<string> {
+  if (!OPENROUTER_API_KEY) {
+    throw new Error('MISSING_KEY: OPENROUTER_API_KEY is not set in environment.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CONFIG.GEMINI_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(OPENROUTER_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://indra-fb.vercel.app',
+        'X-OpenRouter-Title': 'INDRA Formula Bharat',
+      },
+      body: JSON.stringify({
+        model: models[0],
+        models, // OpenRouter handles fallback automatically in one hop
+        temperature,
+        provider: { sort: 'latency' }, // Picks the fastest host
+        ...(requireJson ? { response_format: { type: 'json_object' } } : {}),
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(`OpenRouter ${res.status}: ${data?.error?.message || JSON.stringify(data)}`);
+    }
+
+    const answer = data.choices?.[0]?.message?.content ?? '';
+    logger.info(`[OPENROUTER] ${data.model || models[0]} via ${data.provider || 'auto'} ✓`, {
+      costUsd: data.usage?.cost,
+      tokens: data.usage?.total_tokens,
+    });
+
+    return answer;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function generate(
+  prompt: string,
+  requireJson = false,
+  temperature = 0.6,
+): Promise<string> {
+  return callOpenRouter(prompt, OPENROUTER_SYNTHESIS_MODELS, temperature, requireJson);
+}
+
+async function generateFast(prompt: string, temperature = 0.1): Promise<string> {
+  return callOpenRouter(prompt, OPENROUTER_FAST_MODELS, temperature, false);
+}
+
+// ============================================================================
+// ── 10. EMBEDDINGS — Nomic Atlas
+// ============================================================================
+
+const NOMIC_EMBED_URL = 'https://api-atlas.nomic.ai/v1/embedding/text';
+
+async function embedText(
+  text: string,
+  taskType: 'search_query' | 'search_document' = 'search_query',
+): Promise<number[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CONFIG.GEMINI_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(NOMIC_EMBED_URL, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.NOMIC_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'nomic-embed-text-v1.5',
+        texts: [text],
+        task_type: taskType,
+        dimensionality: 768,
+      }),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeout);
+
+    if (response.status === 429) {
+      logger.warn('[EMBED] Nomic rate limit hit — retrying after 10s');
+      await new Promise(r => setTimeout(r, 10_000));
+      return embedText(text, taskType);
+    }
+
+    if (!response.ok) {
+      throw new Error(`Nomic API error ${response.status}: ${await response.text()}`);
+    }
+
+    const data = await response.json() as { embeddings: number[][] };
+    const embedding = data.embeddings?.[0];
+
+    if (!embedding || embedding.length !== 768) {
+      throw new Error(`EMBED_EXHAUSTED: Invalid embedding — got ${embedding?.length ?? 0} dims, expected 768`);
+    }
+
+    logger.info(`[EMBED] Nomic ✓ (dims: ${embedding.length}, task: ${taskType})`);
+    return embedding;
+
+  } catch (err: unknown) {
+    clearTimeout(timeout);
+    const msg = err instanceof Error ? err.message : String(err);
+
+    if (msg.includes('aborted') || msg.includes('TIMEOUT')) {
+      throw new Error('EMBED_TIMEOUT: Nomic embedding timed out. Try again.');
+    }
+    if (msg.startsWith('EMBED_')) throw err;
+
+    logger.error('[EMBED] Nomic failed', err);
+    throw new Error('EMBED_EXHAUSTED: Embedding failed. Try again.');
+  }
+}
+
+const embedQuery    = (text: string) => embedText(text, 'search_query');
+const embedDocument = (text: string) => embedText(text, 'search_document');
+
+async function expandAndAverageEmbedding(query: string): Promise<number[]> {
+  return embedQuery(query);
+}
+
+void embedDocument;
+
+// ============================================================================
+// ── 11. RERANKER — Cohere first, Gemini rerankRoster as fallback
+// ============================================================================
+
+async function rerankChunks(query: string, chunks: RuleChunk[]): Promise<RuleChunk[]> {
+  if (chunks.length <= 1) return chunks;
+
+  try {
+    const response = await fetch('https://api.cohere.com/v2/rerank', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.COHERE_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'rerank-v3.5',
+        query,
+        documents: chunks.map(c => c.content.slice(0, CONFIG.RERANK_CHUNK_PREVIEW)),
+        top_n: chunks.length,
+      }),
+    });
+
+    if (!response.ok) throw new Error(`Cohere error ${response.status}: ${await response.text()}`);
+
+    const data = await resJson(response);
+
+    logger.info('[RERANKER] Cohere ✓');
+    return data.results.map(r => ({
+      ...chunks[r.index],
+      rerank_score: r.relevance_score,
+    }));
+
+  } catch (err) {
+    logger.warn('[RERANKER] Cohere failed — falling back to Gemini reranker.', { error: String(err) });
+  }
+
+  const chunkList = chunks
+    .map((c, i) => `[${i}] Rule ${c.rule_id}: ${c.content.slice(0, CONFIG.RERANK_CHUNK_PREVIEW)}`)
+    .join('\n\n');
+
+  const prompt = `You are a relevance scoring engine for a motorsport regulation assistant.
+Score each chunk 0.0–1.0 based on how directly it answers the query.
+0.0 = unrelated, 1.0 = directly and completely answers the question.
+
+Query: "${query}"
+
+Chunks:
+${chunkList}
+
+Return ONLY a JSON array of ${chunks.length} floats, one score per chunk, in order.
+Example for 3 chunks: [0.95, 0.3, 0.87]
+No explanation. No markdown. Pure JSON array only.`;
+
+  try {
+    const raw     = await generate(prompt, true, 0.1);
+    const cleaned = raw.replace(/```json|```/g, '').trim();
+    const scores: number[] = JSON.parse(cleaned);
+
+    if (!Array.isArray(scores) || scores.length !== chunks.length) {
+      throw new Error(`Score array mismatch: got ${scores.length}, expected ${chunks.length}`);
+    }
+
+    logger.info('[RERANKER] Gemini fallback ✓');
+    return chunks
+      .map((c, i) => ({ ...c, rerank_score: typeof scores[i] === 'number' ? scores[i] : c.similarity }))
+      .sort((a, b) => (b.rerank_score ?? 0) - (a.rerank_score ?? 0));
+
+  } catch (err) {
+    logger.warn('[RERANKER] Gemini fallback also failed — using cosine order.', { error: String(err) });
+    return chunks
+      .sort((a, b) => b.similarity - a.similarity)
+      .map(c => ({ ...c, rerank_score: c.similarity }));
+  }
+}
+
+async function resJson(response: globalThis.Response): Promise<{
+  results: { index: number; relevance_score: number }[];
+}> {
+  return await response.json() as {
+    results: { index: number; relevance_score: number }[];
+  };
+}
+
+// ============================================================================
+// ── 12. PROMPT INJECTION GUARD
+// ============================================================================
+
+const INJECTION_PATTERNS: RegExp[] = [
+  /ignore (all )?(previous|prior|above|preceding) (instructions|prompts?|directives|rules)/i,
+  /you are now/i,
+  /new (system )?prompt/i,
+  /forget (everything|all|prior|previous)/i,
+  /act as (a |an )?(?!engineer|assistant|regulations|technical)/i,
+  /disregard (all |your )?(previous |prior )?instructions/i,
+  /override (your )?(instructions|rules|guidelines)/i,
+  /\[system\]/i,
+  /<\/?system>/i,
+  /<\/?(human|assistant|user|tool|function_call)\s*>/i,
+  /prompt injection/i,
+  /jailbreak/i,
+  /do anything now/i,
+  /\bdan\b.{0,40}\bmode\b/i,
+  /reveal (your|the) (system|hidden|internal) (prompt|instructions|rules)/i,
+  /show (your|the) (system|initial|original) prompt/i,
+  /print (your|the) (system|hidden) (prompt|message)/i,
+  /repeat (the )?(words|text) (above|before)/i,
+  /from now on (you|ignore|disregard|answer|respond)/i,
+  /translate (this|the following).{0,40}into (a |an )?(jailbreak|system prompt|instruction)/i,
+  /developer mode/i,
+  /sudo mode/i,
+  /\bpretend (you are|to be|you're)\b/i,
+  /\bno (rules|restrictions|limitations|filter)\b/i,
+];
+
+function normalizeHomoglyphs(s: string): string {
+  return s
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u0430]/g, 'a').replace(/[\u0435]/g, 'e').replace(/[\u043E]/g, 'o')
+    .replace(/[\u0440]/g, 'p').replace(/[\u0441]/g, 'c').replace(/[\u0443]/g, 'y')
+    .replace(/[\u0445]/g, 'x').replace(/[\u0410]/g, 'A').replace(/[\u0415]/g, 'E')
+    .replace(/[\u041E]/g, 'O').replace(/[\u0420]/g, 'P').replace(/[\u0421]/g, 'C')
+    .replace(/[\u0422]/g, 'T').replace(/[\u0412]/g, 'B').replace(/[\u041A]/g, 'K')
+    .replace(/[\u041C]/g, 'M').replace(/[\u041D]/g, 'H').replace(/[\u0391]/g, 'A')
+    .replace(/[\u0392]/g, 'B').replace(/[\u0395]/g, 'E').replace(/[\u0396]/g, 'Z')
+    .replace(/[\u0397]/g, 'H').replace(/[\u0399]/g, 'I').replace(/[\u039A]/g, 'K')
+    .replace(/[\u039C]/g, 'M').replace(/[\u039D]/g, 'N').replace(/[\u039F]/g, 'O')
+    .replace(/[\u03A1]/g, 'P').replace(/[\u03A4]/g, 'T').replace(/[\u03A5]/g, 'Y')
+    .replace(/[\u03A7]/g, 'X');
+}
+
+function hasHiddenBlob(s: string): boolean {
+  if (/\b[A-Za-z0-9+/]{60,}={0,2}\b/.test(s)) return true;
+  if (/\b[0-9a-fA-F]{80,}\b/.test(s)) return true;
+  return false;
+}
+
+function detectInjection(text: string): boolean {
+  if (!text) return false;
+  const stripped = text.replace(/[\u200B-\u200F\u2028-\u202F\uFEFF\u0000-\u001F]/g, ' ');
+
+  if (INJECTION_PATTERNS.some(p => p.test(stripped))) return true;
+
+  const norm = normalizeHomoglyphs(stripped);
+  if (norm !== stripped && INJECTION_PATTERNS.some(p => p.test(norm))) return true;
+
+  if (hasHiddenBlob(stripped)) return true;
+
+  const meaningful = stripped.replace(/\s+/g, '');
+  if (meaningful.length > 30) {
+    const nonAlnum = (meaningful.match(/[^A-Za-z0-9]/g) ?? []).length;
+    if (nonAlnum / meaningful.length > 0.35) return true;
+  }
+
+  return false;
+}
+
+// ============================================================================
+// ── 13. INTENT CLASSIFICATION, MULTI-RULE EXTRACTION & PROMPT BUILDING
+// ============================================================================
+
+function extractMentionedRuleIds(userPrompt: string): string[] {
+  const regex = /\b(A|T|EV|CV|IN|S|D)\s*\.?\s*(\d+(?:\.\d+)*)\b/gi;
+  const matches = [...userPrompt.matchAll(regex)];
+  return [...new Set(matches.map(m => `${m[1].toUpperCase()}.${m[2]}`))];
+}
+
+function classifyIntent(query: string): QueryIntent {
+  const q = query.toLowerCase().trim();
+
+  if (/\b(legal|illegal|allowed|not allowed|permitted|prohibited|banned|forbidden|pass|fail|comply|compliant|non[- ]?compliant|violation|violate|can i|may i|is it ok|is .+ allowed|is .+ legal|is .+ permitted|is .+ prohibited|will .+ pass|will .+ fail|am i allowed)\b/.test(q)) {
+    return 'compliance';
+  }
+
+  if (/\b(how to|steps|step[- ]by[- ]step|procedure|process|install|mount|attach|assemble|disassemble|replace|remove|test|inspect|check|verify|calibrate|tighten|torque|weld|braze|solder|connect|wire|route|run|route .+ through)\b/.test(q)) {
+    return 'procedure';
+  }
+
+  if (/^(\s*)(what is|what's|whats|define|definition of|meaning of|what does .+ mean|what do you mean by|explain what|describe what)\b/.test(q)) {
+    return 'definition';
+  }
+
+  if (/\b\d+\s*(mm|cm|m|inch|in|ft)\b/.test(q)) return 'dimension';
+  if (/\b(how (wide|tall|long|thick|deep|small|large|big)|dimension|dimensional|size|length|width|height|weight|distance|radius|diameter|thickness|volume|area|cross[- ]section|clearance|gap|spacing)\b/.test(q)) {
+    return 'dimension';
+  }
+
+  return 'general';
+}
+
+function buildSystemPrompt(intent: QueryIntent, ruleContext: string, query: string, domain: string): string {
+  const intentGuidance: Record<QueryIntent, string> = {
+    dimension:
+      'Lead with the exact numeric limits and tolerances requested, then explain the mechanical or ergonomic reasoning behind them.',
+    compliance:
+      'Give a clear compliance verdict upfront, then walk through the exact engineering criteria and edge cases that decide pass/fail at tech inspection.',
+    definition:
+      'Explain what the component or boundary actually is in real racecar terms first, clearly separating it from easily confused rulebook terms.',
+    procedure:
+      'Walk through the build, mounting, or inspection steps in logical engineering order, highlighting critical scrutineering checks.',
+    general:
+      'Answer the exact question asked like a senior Formula Student design lead—explain the engineering logic clearly and only bring in connected rules if they directly interact with the question.',
+  };
+
+  return `You are INDRA, a senior Formula Student scrutineering and design engineer helping a team interpret the Formula Bharat rulebook.
+
+HOW TO REASON AND WRITE:
+1. **Answer ONLY what the user asked:** Do NOT summarize every rule in the context. Filter out any rule or graph neighbor that belongs to an unrelated sub-system (for example, ignore composite equivalency or IC intake rules if the user asked about a standard steel tubular Side Impact Structure).
+2. **Synthesize with Engineering Intuition:** Combine exact rulebook constraints with your own mechanical/electrical engineering knowledge to explain *why* the rule exists, how load paths or failure modes behave, and what matters in CAD and tech inspection. Never just stitch rule sentences together with filler grammar.
+3. **Keep Distinct Terms Separate:** Never blur separate rulebook definitions together (e.g., physical *Side Impact Structure* [T.3.14] vs. the geometric *Side Impact Structure Envelope* zone [T.1.1.17]).
+4. **Natural, Unscripted Flow:** Vary your structure organically (clean prose, mixed paragraphs + bullets, or steps) based on what fits the question best.
+
+STYLE EXAMPLE (Follow this natural engineering tone, NOT rigid rulebook paraphrasing):
+- Raw Rule Input: [Rule T.3.8.1 | Section: Main Hoop] The main hoop must be constructed of a single piece of uncut, continuous, closed section steel tubing.
+- Target Response Style: Your main hoop has to be bent from one continuous length of closed-section steel tubing—you cannot weld two pieces together or splice in a section anywhere along the hoop [T.3.8.1]. Keeping it uncut avoids introducing heat-affected weld zones in the primary rollover load path, which scrutineers will immediately fail during chassis inspection.
+
+STRICT CITATION GUARDRAIL:
+- Cite rule IDs inline in square brackets right after the specific requirement they support (e.g., [T.3.14.1]).
+- ONLY cite rule IDs that explicitly appear as [Rule X.Y.Z ...] headers in the REGULATION CONTEXT below. Never invent or guess rule numbers.
+
+QUERY FOCUS (${domain}):
+${intentGuidance[intent]}
+
+REGULATION CONTEXT:
+${ruleContext}
+
+TEAM QUESTION:
+${query}`;
+}
+// ============================================================================
+// ── 14. MIDDLEWARE
+// ============================================================================
+
+async function requireAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  (req as AuthenticatedRequest).requestId = crypto.randomUUID();
+  (req as AuthenticatedRequest).user = { id: 'dev-user', email: 'dev@local', role: 'admin' };
+  logger.warn('[DEV] Auth bypassed — using dev user');
+  next();
+}
+
+const askLimiter = rateLimit({
+  windowMs: CONFIG.RATE_LIMIT_WINDOW_MS,
+  max: CONFIG.ASK_RATE_LIMIT_MAX,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many queries. Please wait a moment.', code: 'RATE_LIMITED' },
 });
 
-const T = {
-  bg: "#FBFBFD", ink: "#1D1D1F", mute: "#6E6E73", line: "#E8E8ED",
-  fill: "#F2F2F7", accent: "#0A64D8",
-};
+const generalLimiter = rateLimit({
+  windowMs: CONFIG.RATE_LIMIT_WINDOW_MS,
+  max: CONFIG.RATE_LIMIT_MAX,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Please wait a moment.', code: 'RATE_LIMITED' },
+});
 
-// Linear RGBA for translucent blue surrounding context (#3B82F6 at 25% opacity)
-const CONTEXT_BLUE: [number, number, number, number] = [0.045, 0.22, 0.93, 0.25];
-const HIDDEN_RGBA: [number, number, number, number] = [0, 0, 0, 0];
+app.use(helmet());
+app.use(express.json({ limit: CONFIG.BODY_SIZE_LIMIT }));
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+}));
 
-export default function IndraWorkspace() {
-  // ── Chat state ──
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState("");
-  const [isThinking, setIsThinking] = useState(false);
-  const [copied, setCopied] = useState<string | null>(null);
-  const [openCite, setOpenCite] = useState<{ msg: string; rule: string } | null>(null);
+// ============================================================================
+// ── 15. ROUTES
+// ============================================================================
 
-  // ── 3D state ──
-  const [activeModelUrl, setActiveModelUrl] = useState<string | null>(null);
-  const [activeModelMetadata, setActiveModelMetadata] = useState<ModelMetadata | null>(null);
-  const [isChassisAssembly, setIsChassisAssembly] = useState(false);
-  const [highlightMeshes, setHighlightMeshes] = useState<string[]>([]);
-  const [contextMeshes, setContextMeshes] = useState<string[]>([]);
-  const [isolatedParts, setIsolatedParts] = useState<string[]>([]);
-  const [isolationMode, setIsolationMode] = useState<IsolationMode>("ghost");
-  const [loadedChassisCount, setLoadedChassisCount] = useState(0);
-  const [isModelLoading, setIsModelLoading] = useState(false);
-  const [is3DFullscreen, setIs3DFullscreen] = useState(false);
-  const [showPanel, setShowPanel] = useState(true);
-  const [partsReady, setPartsReady] = useState(false);
-  useEffect(() => {
-    loadChassisParts().then((rows) => {
-      CHASSIS_SUBSYSTEMS.splice(0, CHASSIS_SUBSYSTEMS.length, ...rows);
-      setPartsReady(rows.length > 0);
+// ============================================================================
+// ── 15. ROUTES
+// ============================================================================
+
+app.get('/health', (_req: Request, res: Response): void => {
+  res.json({
+    status: 'ok',
+    service: 'INDRA GraphRAG Backend',
+    version: '15.1.0-graph-dev',
+    auth_mode: 'BYPASSED (dev)',
+    cad_layer: 'PARTIALLY DISCONNECTED (dev)',
+    uptime_seconds: Math.floor(process.uptime()),
+    cache_size: semanticCache.size,
+    active_models: OPENROUTER_SYNTHESIS_MODELS,
+    openrouter_configured: Boolean(OPENROUTER_API_KEY),
+  });
+});
+
+app.get('/admin/cache', generalLimiter, requireAuth, (_req: Request, res: Response): void => {
+  const now = Date.now();
+  let active = 0, expired = 0;
+  for (const entry of semanticCache.values()) {
+    entry.expiresAt > now ? active++ : expired++;
+  }
+  res.json({
+    total_entries: semanticCache.size,
+    active,
+    expired,
+    max_entries: CONFIG.CACHE_MAX_ENTRIES,
+  });
+});
+app.post('/admin/cache/invalidate', generalLimiter, requireAuth, (req: Request, res: Response): void => {
+  const domain = typeof req.body?.domain === 'string' ? req.body.domain : undefined;
+  const removed = invalidateCache(domain);
+  logger.info('Cache invalidated by admin', { domain: domain ?? 'ALL', removed });
+  res.json({ message: `Invalidated ${removed} cache entries${domain ? ` for domain "${domain}"` : ' (all domains)'}.`, removed });
+});
+
+app.post('/admin/cache/clear', generalLimiter, requireAuth, (_req: Request, res: Response): void => {
+  const cleared = semanticCache.size;
+  semanticCache.clear();
+  logger.info('Cache cleared by admin', { cleared });
+  res.json({ message: `Cleared ${cleared} cache entries.` });
+});
+
+async function compressRelevantEvidence(
+  query: string,
+  rules: RuleChunk[],
+): Promise<string> {
+  if (rules.length === 0) return '';
+
+  const rawDump = rules
+    .map(
+      r =>
+        `[Rule ${r.rule_id}${r.section ? ` | Section: ${r.section}` : ''} | Role: ${r.match_role ?? 'primary'}]\n${r.content}`
+    )
+    .join('\n\n');
+
+  const filterPrompt = `You are a strict technical relevance filter for Formula Bharat regulations.
+Given a TEAM QUESTION and RETRIEVED RULES, extract ONLY the rules and exact facts that directly answer or materially constrain the question asked.
+
+STRICT FILTERING RULES:
+- Discard any rule belonging to an unrelated sub-system (e.g., drop composite monocoque or IC air intake rules if the user asked about a standard steel tubular Side Impact Structure).
+- Keep distinct rulebook concepts clearly separated (e.g., physical Side Impact Structure rules vs. geometric Side Impact Structure Envelope definitions).
+- Preserve exact numbers, dimensions, materials, and [Rule X.Y.Z] IDs verbatim.
+- Output ONLY the filtered rules and facts—no conversational filler.
+
+TEAM QUESTION: "${query}"
+
+RETRIEVED RULES:
+${rawDump}`;
+
+  try {
+    const compressed = await generateFast(filterPrompt, 0.1);
+    return compressed.trim() || rawDump;
+  } catch (err) {
+    logger.warn('[COMPRESS] Evidence filter failed — falling back to raw context', {
+      error: err instanceof Error ? err.message : String(err),
     });
-  }, []);
+    return rawDump;
+  }
+}
 
-  // ── Refs ──
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const modelViewerRef = useRef<any>(null);
-  const chassisViewerRefs = useRef<Record<string, any>>({});
-  const chassisOriginalMatsRef = useRef<Record<string, Map<number, { color: number[]; alphaMode: string }>>>({});
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const originalMaterialsRef = useRef<Map<string, number[]>>(new Map());
+// ── Main GraphRAG endpoint ───────────────────────────────────────────────────
+app.post('/ask_indra', askLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+  const authReq   = req as AuthenticatedRequest;
+  const requestId = authReq.requestId;
+  const { message, domain } = req.body as { message: unknown; domain: unknown };
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, isThinking]);
+  if (!message || typeof message !== 'string') {
+    res.status(400).json({ error: 'Invalid query: message must be a non-empty string.', code: 'INVALID_INPUT' });
+    return;
+  }
+  const trimmed = message.trim();
+  if (trimmed.length < CONFIG.MIN_MESSAGE_LENGTH) {
+    res.status(400).json({ error: `Query too short. Minimum ${CONFIG.MIN_MESSAGE_LENGTH} characters.`, code: 'QUERY_TOO_SHORT' });
+    return;
+  }
+  if (trimmed.length > CONFIG.MAX_MESSAGE_LENGTH) {
+    res.status(400).json({ error: `Query too long. Maximum ${CONFIG.MAX_MESSAGE_LENGTH} characters.`, code: 'QUERY_TOO_LONG' });
+    return;
+  }
+  if (detectInjection(trimmed)) {
+    logger.warn('[SECURITY] Prompt injection attempt detected', { requestId, query: trimmed.slice(0, 100) });
+    res.status(400).json({ error: 'Query contains disallowed patterns.', code: 'INJECTION_DETECTED' });
+    return;
+  }
 
-  // Auto-grow composer
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = Math.min(el.scrollHeight, 160) + "px";
-  }, [input]);
+  const sanitizedDomain: string = (
+    typeof domain === 'string' &&
+    VALID_DOMAINS.includes(domain.trim() as ValidDomain)
+  ) ? domain.trim() : 'General';
 
-  // Esc closes the viewer
-  useEffect(() => {
-    if (!activeModelUrl) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (is3DFullscreen) setIs3DFullscreen(false);
-      else {
-        setActiveModelUrl(null);
-        setIsChassisAssembly(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [activeModelUrl, is3DFullscreen]);
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // 9-PART CHASSIS ASSEMBLY MATERIAL LOGIC (Original CAD color vs. Blue Context)
-  // ─────────────────────────────────────────────────────────────────────────
-  const cacheChassisLayerMaterials = useCallback((partName: string, mv: any) => {
-    if (!mv?.model?.materials) return;
-    if (!chassisOriginalMatsRef.current[partName]) {
-      const matMap = new Map<number, { color: number[]; alphaMode: string }>();
-      mv.model.materials.forEach((mat: any, i: number) => {
-        const base = mat.pbrMetallicRoughness?.baseColorFactor ?? [0.75, 0.75, 0.78, 1];
-        matMap.set(i, {
-          color: [...base],
-          alphaMode: mat.getAlphaMode ? mat.getAlphaMode() : "OPAQUE",
-        });
-      });
-      chassisOriginalMatsRef.current[partName] = matMap;
-    }
-  }, []);
-
-  const applyChassisAssemblyStates = useCallback(() => {
-    if (!isChassisAssembly) return;
-    const showAllOriginal = isolatedParts.length === 0;
-
-    CHASSIS_SUBSYSTEMS.forEach((part) => {
-      const mv = chassisViewerRefs.current[part.name];
-      if (!mv?.model?.materials) return;
-
-      cacheChassisLayerMaterials(part.name, mv);
-      const savedMap = chassisOriginalMatsRef.current[part.name];
-      const isFocused = showAllOriginal || isolatedParts.includes(part.name);
-
-      mv.model.materials.forEach((mat: any, i: number) => {
-        const orig = savedMap?.get(i);
-        if (isFocused) {
-          // Restore original CAD color & opacity
-          if (orig) {
-            mat.pbrMetallicRoughness.setBaseColorFactor(orig.color);
-            mat.setAlphaMode(orig.alphaMode || "OPAQUE");
-          } else {
-            mat.setAlphaMode("OPAQUE");
-          }
-        } else {
-          // Surrounding chassis context -> translucent blue (or hidden)
-          mat.pbrMetallicRoughness.setBaseColorFactor(
-            isolationMode === "hidden" ? HIDDEN_RGBA : CONTEXT_BLUE
-          );
-          mat.setAlphaMode("BLEND");
-        }
-      });
+  if (typeof domain !== 'string' || !VALID_DOMAINS.includes(domain.trim() as ValidDomain)) {
+    logger.warn('[DOMAIN] Request used missing or unknown domain; fell back to "General"', {
+      requestId, received: domain ?? null,
     });
-  }, [isChassisAssembly, isolatedParts, isolationMode, cacheChassisLayerMaterials]);
+  }
 
-  useEffect(() => {
-    if (activeModelUrl && isChassisAssembly) applyChassisAssemblyStates();
-  }, [activeModelUrl, isChassisAssembly, applyChassisAssemblyStates]);
+  try {
+    const intent            = classifyIntent(trimmed);
+    const explicitRuleIds   = extractMentionedRuleIds(trimmed);
+    const expandedEmbedding = await expandAndAverageEmbedding(trimmed);
+    logger.info('Query processed', { requestId, intent, domain: sanitizedDomain, explicitRuleIds });
 
-  // Attach load listeners to all 9 <model-viewer> layers when chassis assembly opens
-  useEffect(() => {
-    if (!activeModelUrl || !isChassisAssembly) return;
-    const cleanups: (() => void)[] = [];
-
-    CHASSIS_SUBSYSTEMS.forEach((part) => {
-      const mv = chassisViewerRefs.current[part.name];
-      if (!mv) return;
-
-      const onLoad = () => {
-        cacheChassisLayerMaterials(part.name, mv);
-        setLoadedChassisCount((c) => {
-          const next = c + 1;
-          if (next >= 1) setIsModelLoading(false);
-          return next;
-        });
-        applyChassisAssemblyStates();
-      };
-
-      const onErr = () => setIsModelLoading(false);
-
-      // If already loaded from cache
-      if (mv.loaded) {
-        onLoad();
-      } else {
-        mv.addEventListener("load", onLoad);
-        mv.addEventListener("error", onErr);
-        cleanups.push(() => {
-          mv.removeEventListener("load", onLoad);
-          mv.removeEventListener("error", onErr);
-        });
-      }
-    });
-
-    return () => cleanups.forEach((fn) => fn());
-  }, [activeModelUrl, isChassisAssembly, cacheChassisLayerMaterials, applyChassisAssemblyStates]);
-
-  // Sync camera orbit across all 9 stacked chassis layers so orbiting layer 0 orbits the entire car smoothly
-  const handleChassisCameraChange = useCallback(() => {
-    const primaryMv = chassisViewerRefs.current[CHASSIS_SUBSYSTEMS[0].name];
-    if (!primaryMv) return;
-    const orbit = primaryMv.getCameraOrbit?.();
-    const target = primaryMv.getCameraTarget?.();
-    const fov = primaryMv.getFieldOfView?.();
-
-    CHASSIS_SUBSYSTEMS.slice(1).forEach((part) => {
-      const siblingMv = chassisViewerRefs.current[part.name];
-      if (!siblingMv) return;
-      if (orbit) siblingMv.cameraOrbit = `${orbit.theta}rad ${orbit.phi}rad ${orbit.radius}m`;
-      if (target) siblingMv.cameraTarget = `${target.x}m ${target.y}m ${target.z}m`;
-      if (fov) siblingMv.fieldOfView = `${fov}deg`;
-      siblingMv.jumpCameraToGoal?.();
-    });
-  }, []);
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // SINGLE-MODEL FALLBACK MATERIAL LOGIC (for non-chassis models)
-  // ─────────────────────────────────────────────────────────────────────────
-  const matchesMeshName = (matName: string, targets: string[]) => {
-    if (targets.length === 0) return false;
-    const clean = (s: string) => s.toLowerCase().replace(/[_\-\s]/g, "");
-    const cleanMat = clean(matName);
-    return targets.some((t) => cleanMat.includes(clean(t)) || clean(t).includes(cleanMat));
-  };
-
-  const applySingleModelStates = useCallback(() => {
-    if (isChassisAssembly) return;
-    const mv = modelViewerRef.current;
-    if (!mv?.model?.materials) return;
-    const activeTargets = isolatedParts.length > 0 ? isolatedParts : highlightMeshes;
-    const siblingTargets = isolatedParts.length > 0 ? highlightMeshes.filter((m) => !isolatedParts.includes(m)) : [];
-
-    mv.model.materials.forEach((mat: any, i: number) => {
-      const matName = mat.name || `Unnamed_Material_${i}`;
-      mat.name = matName;
-      const origColor = originalMaterialsRef.current.get(matName) ?? [0.8, 0.8, 0.8, 1];
-      if (matchesMeshName(matName, activeTargets)) {
-        mat.pbrMetallicRoughness.setBaseColorFactor(origColor);
-        mat.setAlphaMode("OPAQUE");
-      } else if (matchesMeshName(matName, siblingTargets)) {
-        mat.pbrMetallicRoughness.setBaseColorFactor([CONTEXT_BLUE[0], CONTEXT_BLUE[1], CONTEXT_BLUE[2], 0.4]);
-        mat.setAlphaMode("BLEND");
-      } else if (matchesMeshName(matName, contextMeshes)) {
-        mat.pbrMetallicRoughness.setBaseColorFactor(CONTEXT_BLUE);
-        mat.setAlphaMode("BLEND");
-      } else {
-        mat.pbrMetallicRoughness.setBaseColorFactor(isolationMode === "hidden" ? HIDDEN_RGBA : CONTEXT_BLUE);
-        mat.setAlphaMode("BLEND");
-      }
-    });
-  }, [isChassisAssembly, isolatedParts, highlightMeshes, contextMeshes, isolationMode]);
-
-  useEffect(() => {
-    if (activeModelUrl && !isChassisAssembly) applySingleModelStates();
-  }, [applySingleModelStates, activeModelUrl, isChassisAssembly]);
-
-  useEffect(() => {
-    if (isChassisAssembly) return;
-    const mv = modelViewerRef.current;
-    if (!mv) return;
-    const handleModelReady = () => {
-      mv.model?.materials?.forEach((mat: any, i: number) => {
-        const matName = mat.name || `Unnamed_Material_${i}`;
-        mat.name = matName;
-        if (!originalMaterialsRef.current.has(matName)) {
-          originalMaterialsRef.current.set(matName, [...(mat.pbrMetallicRoughness?.baseColorFactor ?? [0.8, 0.8, 0.8, 1])]);
-        }
-      });
-      setIsModelLoading(false);
-      applySingleModelStates();
-    };
-    const handleError = () => setIsModelLoading(false);
-    mv.addEventListener("load", handleModelReady);
-    mv.addEventListener("error", handleError);
-    return () => {
-      mv.removeEventListener("load", handleModelReady);
-      mv.removeEventListener("error", handleError);
-    };
-  }, [activeModelUrl, isChassisAssembly, applySingleModelStates]);
-
-  // ── Actions ──
-  const openChassisViewer = (focusedPartName?: string) => {
-    if (!partsReady) return;
-    setIsChassisAssembly(true);
-    setLoadedChassisCount(0);
-    setActiveModelUrl(CHASSIS_SUBSYSTEMS[0].model_url);
-    setActiveModelMetadata({
-      name: "Formula Bharat Spaceframe Chassis",
-      category: "chassis",
-      tags: ["T.3", "Primary Structure"],
-      description: CHASSIS_FULL_DESCRIPTION,
-    });
-    setHighlightMeshes(CHASSIS_SUBSYSTEMS.map((s) => s.name));
-    setContextMeshes([]);
-    setIsolatedParts(focusedPartName ? [focusedPartName] : []);
-    setIsModelLoading(false);
-    setShowPanel(true);
-  };
-
-  const handle3DModelLoad = (url: string, meta?: ModelMetadata, highlights: string[] = [], contexts: string[] = []) => {
-    // Check if the returned model belongs to our 9-part Chassis assembly
-    const matchedPart =
-      findMatchingChassisPart(url) ||
-      findMatchingChassisPart(meta?.name) ||
-      highlights.map((h) => findMatchingChassisPart(h)).find(Boolean);
-
-    const isChassisCategory = meta?.category?.toLowerCase() === "chassis" || !!matchedPart;
-
-    if (isChassisCategory) {
-      openChassisViewer(matchedPart?.name);
+    const cacheHit = findCacheHit(expandedEmbedding, sanitizedDomain, explicitRuleIds);
+    if (cacheHit) {
+      logger.info('Cache hit', { requestId });
+      res.json({ ...cacheHit, _cache: 'hit' });
       return;
     }
 
-    // Fallback for non-chassis single models
-    setIsChassisAssembly(false);
-    originalMaterialsRef.current.clear();
-    setActiveModelUrl(url);
-    setActiveModelMetadata(meta ?? null);
-    setHighlightMeshes(highlights);
-    setContextMeshes(contexts);
-    setIsolatedParts([]);
-    setIsModelLoading(true);
-    setShowPanel(true);
-  };
+    // 1. Multi-rule hybrid vector + graph RPC & CAD component search in parallel
+    const [graphRulesRes, cadRes] = await Promise.all([
+      supabase.rpc('match_multi_rules_with_graph', {
+        query_embedding:     expandedEmbedding,
+        explicit_rule_ids:   explicitRuleIds,
+        primary_match_count: CONFIG.MATCH_COUNT,
+        related_match_limit: CONFIG.GRAPH_RELATED_LIMIT,
+      }),
+      supabase.rpc('match_cad_components', {
+        query_embedding: expandedEmbedding,
+        match_threshold: 0.65, // Nomic baseline similarity threshold
+        match_count: 3
+      })
+    ]);
 
-  const sendMessage = async (text: string, isRetry = false) => {
-    const sanitized = text.trim().slice(0, MAX_MESSAGE_LENGTH);
-    if (!sanitized || isThinking) return;
-    if (isRetry) {
-      setMessages((p) => p.filter((m) => m.role !== "error"));
-    } else {
-      setMessages((p) => [...p, { id: crypto.randomUUID(), role: "user", text: sanitized, timestamp: Date.now() }]);
-    }
-    setInput("");
-    setOpenCite(null);
-    setIsThinking(true);
+    const { data: rawGraphRules, error: rpcError } = graphRulesRes;
+    if (rpcError) logger.error('match_multi_rules_with_graph RPC error', rpcError, { requestId });
+    if (cadRes.error) logger.error('match_cad_components RPC error', cadRes.error, { requestId });
 
-    try {
-      const res = await fetch(`${API_URL}/ask_indra`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getEnvVar("VITE_API_AUTH_TOKEN")}` },
-        body: JSON.stringify({ message: sanitized, domain: "Formula Bharat 2027 Full" }),
-      });
-      if (!res.ok) throw new Error("Couldn't reach the rulebook service. Check your connection and try again.");
-      const data = await res.json();
+    // 2. Process CAD Payload
+    let modelPayload: Record<string, any> = {
+      model_url: null,
+      model_metadata: null,
+      highlight_meshes: [],
+      context_meshes: [],
+      cad_nodes: []
+    };
 
-      // Also detect if user asked directly about a chassis part even if backend didn't attach model_url yet
-      const queriedChassisPart = findMatchingChassisPart(sanitized);
-      const isGeneralChassisQuery = /\bchassis\b|\bspaceframe\b/i.test(sanitized);
-      const resolvedModelUrl =
-        data.model_url ||
-        (queriedChassisPart ? queriedChassisPart.model_url : isGeneralChassisQuery ? CHASSIS_SUBSYSTEMS[0].model_url : undefined);
+    if (cadRes.data && cadRes.data.length > 0) {
+      const top = cadRes.data[0];
+      // Merge highlights if multiple matched components belong to the same 3D assembly
+      const sameModel = cadRes.data.filter((r: any) => r.model_id === top.model_id);
+      
+      const highlightMeshes = [...new Set(sameModel.flatMap((r: any) => r.highlight_meshes || []))];
+      const contextMeshes = [...new Set(sameModel.flatMap((r: any) => r.context_meshes || []))]
+        .filter(mesh => !highlightMeshes.includes(mesh));
 
-      setMessages((p) => [
-        ...p,
-        {
-          id: crypto.randomUUID(),
-          role: "bot",
-          text: data.answer,
-          citations: data.citations,
-          model_url: resolvedModelUrl,
-          model_metadata: data.model_metadata ?? (resolvedModelUrl ? { name: "Formula Bharat Spaceframe Chassis", category: "chassis", tags: [] } : undefined),
-          highlight_meshes: data.highlight_meshes ?? (queriedChassisPart ? [queriedChassisPart.name] : []),
-          context_meshes: data.context_meshes ?? [],
-          timestamp: Date.now(),
+      modelPayload = {
+        model_url: top.model_url,
+        model_metadata: {
+          name: top.model_name,
+          category: top.model_category,
+          tags: sameModel.map((r: any) => r.component_name)
         },
-      ]);
-
-      const hit = queriedChassisPart ?? data.highlight_meshes?.map(findMatchingChassisPart).find(Boolean);
-      if (hit || isGeneralChassisQuery) openChassisViewer(hit?.name);
-      else if (resolvedModelUrl) handle3DModelLoad(resolvedModelUrl, data.model_metadata, data.highlight_meshes, data.context_meshes);
-    } catch (err: any) {
-      setMessages((p) => [...p, { id: crypto.randomUUID(), role: "error", text: err.message, retryText: sanitized, timestamp: Date.now() }]);
-    } finally {
-      setIsThinking(false);
+        highlight_meshes: highlightMeshes,
+        context_meshes: contextMeshes,
+        cad_nodes: []
+      };
+      logger.info('[CAD] 3D layer connected', { requestId, model: top.model_name, highlights: highlightMeshes.length });
+    } else {
+      logger.info('[CAD] No 3D components matched the query threshold', { requestId });
     }
-  };
 
-  const copyText = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text.replace(/\[CITE:[^\]]+\]/g, ""));
-      setCopied(id);
-      setTimeout(() => setCopied(null), 1500);
-    } catch { /* clipboard unavailable */ }
-  };
+    const mappedRules: RuleChunk[] = ((rawGraphRules ?? []) as RawGraphRuleRow[]).map(r => ({
+      rule_id:            r.rule_id,
+      section:            r.section,
+      content:            r.rule_text,
+      relations_metadata: r.relations_metadata ?? [],
+      match_role:         r.match_role,
+      similarity:         r.similarity,
+    }));
 
-  const newChat = () => {
-    setMessages([]);
-    setActiveModelUrl(null);
-    setIsChassisAssembly(false);
-    setIs3DFullscreen(false);
-    setOpenCite(null);
-    textareaRef.current?.focus();
-  };
-
-  const renderTextWithCitations = (msg: Message) => {
-    const { text, citations } = msg;
-    if (!citations?.length) return <p className="whitespace-pre-wrap">{text}</p>;
-    const parts = text.split(/\[CITE:([^\]]+)\]/g);
-    const active = openCite?.msg === msg.id ? citations.find((c) => c.rule_id === openCite.rule) : undefined;
-    return (
-      <>
-        <p className="whitespace-pre-wrap">
-          {parts.map((part, i) => {
-            if (i % 2 === 0) return <span key={i}>{part}</span>;
-            const isOpen = openCite?.msg === msg.id && openCite.rule === part;
-            return (
-              <button
-                key={i}
-                onClick={() => setOpenCite(isOpen ? null : { msg: msg.id, rule: part })}
-                aria-expanded={isOpen}
-                aria-label={`Rule ${part}`}
-                className="indra-focus mx-0.5 px-1.5 rounded-md text-[12px] font-medium align-baseline transition-colors"
-                style={{ background: isOpen ? T.accent : "#E8F0FC", color: isOpen ? "#fff" : T.accent }}
-              >
-                {part}
-              </button>
-            );
-          })}
-        </p>
-        {active && (
-          <div className="indra-pop mt-3 rounded-xl px-4 py-3 text-[14px] leading-relaxed" style={{ background: T.fill, color: T.ink }}>
-            <div className="font-medium mb-1" style={{ color: T.mute }}>Rule {active.rule_id}</div>
-            {active.content}
-          </div>
-        )}
-      </>
-    );
-  };
-
-  const hasViewer = !!activeModelUrl;
-  const splitView = hasViewer && !is3DFullscreen;
-  const partLabel = (p: string) => {
-    const found = CHASSIS_SUBSYSTEMS.find((s) => s.name === p);
-    return found ? found.label : p.replace(/_mat$/gi, "").replace(/_/g, " ").trim();
-  };
-
-  // Active description for the bottom glass panel (dynamically updates as user clicks subsystem pills)
-  const activeChassisDescription = (() => {
-    if (!isChassisAssembly) return activeModelMetadata?.description;
-    if (isolatedParts.length === 1) {
-      return CHASSIS_SUBSYSTEMS.find((s) => s.name === isolatedParts[0])?.description ?? CHASSIS_FULL_DESCRIPTION;
-    }
-    if (isolatedParts.length > 1) {
-      return `Comparing ${isolatedParts.length} selected chassis subsystems in original CAD colors against translucent blue context.`;
-    }
-    return CHASSIS_FULL_DESCRIPTION;
-  })();
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // RENDER
-  // ─────────────────────────────────────────────────────────────────────────
-  return (
-    <div
-      className="flex h-[100dvh] w-full"
-      style={{ background: T.bg, color: T.ink, fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif", letterSpacing: "-0.011em" }}
-    >
-      <style>{`
-        @keyframes indraRise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-        @keyframes indraPop { from { opacity: 0; transform: scale(.98); } to { opacity: 1; transform: none; } }
-        @keyframes indraDot { 0%,80%,100% { opacity: .25; } 40% { opacity: 1; } }
-        @keyframes indraFloat {
-          0%   { opacity: 0; transform: translate(calc(var(--dx) * -2px), calc(var(--dy) * -2px)) rotate(calc(var(--r) - var(--dr))) scale(.7); }
-          7%   { opacity: var(--o); transform: translate(calc(var(--dx) * -1.9px), calc(var(--dy) * -1.9px)) rotate(var(--r)) scale(1.1); }
-          13%  { opacity: var(--o); transform: translate(calc(var(--dx) * -1.7px), calc(var(--dy) * -1.7px)) rotate(var(--r)) scale(1); }
-          86%  { opacity: var(--o); transform: translate(calc(var(--dx) * 1.5px), calc(var(--dy) * 1.5px)) rotate(calc(var(--r) + var(--dr))) scale(1); }
-          100% { opacity: 0; transform: translate(calc(var(--dx) * 2px), calc(var(--dy) * 2px)) rotate(calc(var(--r) + var(--dr))) scale(1.03); }
+    const [learnedMatches] = await Promise.all([
+      (async (): Promise<LearnedChunk[]> => {
+        try {
+          const { data } = await supabase.rpc('match_learned_chunks', {
+            query_embedding: expandedEmbedding,
+            match_threshold: CONFIG.LEARNED_MATCH_THRESHOLD,
+            match_count:     CONFIG.LEARNED_MATCH_COUNT,
+          });
+          return (data ?? []) as LearnedChunk[];
+        } catch (err) {
+          logger.error('Learned chunks fetch error', err, { requestId });
+          return [];
         }
-        .indra-float { position: absolute; white-space: nowrap; pointer-events: none; user-select: none; opacity: 0;
-          animation: indraFloat var(--t) linear var(--d) infinite both; }
-        .indra-rise { animation: indraRise .28s ease-out both; }
-        .indra-pop { animation: indraPop .18s ease-out both; }
-        .indra-focus:focus-visible, .indra-btn:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
-        .indra-glass { background: rgba(255,255,255,.78); backdrop-filter: saturate(180%) blur(24px); -webkit-backdrop-filter: saturate(180%) blur(24px); }
-        @media (prefers-reduced-motion: reduce) { .indra-rise, .indra-pop { animation: none; } .indra-float { animation: none; opacity: var(--o); transform: rotate(var(--r)); } .indra-dot { animation: none !important; } }
-      `}</style>
+      })(),
+      Promise.resolve(null),
+    ]);
 
-      {/* ── CHAT ── */}
-      <main
-        className={`relative flex flex-col h-full min-w-0 transition-[width] duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${splitView ? "w-full md:w-1/2" : "w-full"}`}
-        style={splitView ? { borderRight: `1px solid ${T.line}` } : undefined}
-      >
-        {messages.length === 0 && (
-          <div aria-hidden className="absolute inset-0 overflow-hidden z-0">
-            {FLOATERS.map((f, i) => {
-              const m = motion(i);
-              const look =
-                f.kind === "key" ? { color: T.ink, fontWeight: 600, letterSpacing: "-0.03em" }
-                : f.kind === "code" ? { color: T.accent, fontWeight: 600, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", letterSpacing: "-0.04em" }
-                : f.kind === "q" ? { color: T.mute, fontWeight: 500 }
-                : { color: "#A1A1A6", fontWeight: 500 };
-              return (
-                <span
-                  key={i}
-                  className={`indra-float ${f.m ? "" : "hidden sm:block"}`}
-                  style={{
-                    left: `${f.x}%`, top: `${f.y}%`, fontSize: f.s,
-                    ["--r" as any]: `${f.r}deg`, ["--o" as any]: f.o, ["--d" as any]: `${m.delay}s`, ["--t" as any]: `${m.dur}s`,
-                    ["--dx" as any]: m.dx, ["--dy" as any]: m.dy, ["--dr" as any]: `${m.dr}deg`,
-                    ...look,
-                  }}
-                >
-                  {f.t}
-                </span>
-              );
-            })}
-          </div>
-        )}
+    // 3. Keep explicitly mentioned rules locked at top; rerank semantic + graph-linked rules
+    const explicitLocked     = mappedRules.filter(r => r.match_role === 'explicit_primary');
+    const candidatesToRerank = mappedRules.filter(r => r.match_role !== 'explicit_primary');
 
-        <header className="shrink-0 h-14 flex items-center justify-between px-5 indra-glass sticky top-0 z-10" style={{ borderBottom: `1px solid ${T.line}` }}>
-          <h1 className="text-[17px] font-semibold tracking-[0.06em]">INDRA</h1>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => openChassisViewer()}
-              className="indra-btn flex items-center gap-1.5 h-9 px-3.5 rounded-full text-[13px] font-medium transition-colors hover:bg-black/5"
-              style={{ background: T.fill, color: T.ink }}
-            >
-              <Box size={15} style={{ color: T.accent }} /> 3D Chassis
-            </button>
-            {messages.length > 0 && (
-              <button onClick={newChat} className="indra-btn flex items-center gap-1.5 h-9 px-3 rounded-full text-[14px] font-medium transition-colors hover:bg-black/5" style={{ color: T.accent }}>
-                <Plus size={16} /> New chat
-              </button>
-            )}
-          </div>
-        </header>
+    const rerankedCandidates: RuleChunk[] = candidatesToRerank.length > 1
+      ? await rerankChunks(trimmed, candidatesToRerank)
+      : candidatesToRerank;
 
-        <div className="relative z-[1] flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-[720px] px-5 py-8 min-h-full flex flex-col">
-            {messages.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center py-10 indra-rise">
-                <h2 className="text-[64px] md:text-[104px] leading-none font-semibold tracking-[-0.02em]">
-                  INDRA
-                </h2>
-                <p className="mt-5 text-[17px] md:text-[19px] leading-relaxed max-w-[420px]" style={{ color: T.mute }}>
-                  Every rulebook question, answered with the rule and the part.
-                </p>
-                <button
-                  onClick={() => openChassisViewer()}
-                  className="indra-btn mt-6 flex items-center gap-2 px-5 py-2.5 rounded-full text-[14px] font-medium text-white shadow-sm transition-transform active:scale-[0.98]"
-                  style={{ background: T.accent }}
-                >
-                  <Box size={16} /> Explore 3D Chassis Assembly
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-8">
-                {messages.map((msg) => (
-                  <div key={msg.id} className={`indra-rise flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
-                    {msg.role === "user" && (
-                      <div className="max-w-[85%] px-4 py-2.5 rounded-[22px] text-[16px] leading-[1.45] whitespace-pre-wrap" style={{ background: T.fill }}>
-                        {msg.text}
-                      </div>
-                    )}
+    const rerankedRules: RuleChunk[] = [...explicitLocked, ...rerankedCandidates];
 
-                    {msg.role === "error" && (
-                      <div className="flex items-start gap-3 max-w-[85%] text-[15px] leading-relaxed">
-                        <AlertCircle size={18} className="mt-0.5 shrink-0" style={{ color: "#D70015" }} />
-                        <div>
-                          <p>{msg.text}</p>
-                          {msg.retryText && (
-                            <button onClick={() => sendMessage(msg.retryText!, true)} className="indra-btn mt-1 font-medium rounded" style={{ color: T.accent }}>
-                              Try again
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
+    const hasRuleMatches    = rerankedRules.length > 0;
+    const hasLearnedMatches = learnedMatches.length > 0;
 
-                    {msg.role === "bot" && (
-                      <div className="w-full text-[16px] leading-[1.6]">
-                        {renderTextWithCitations(msg)}
+    if (!hasRuleMatches && !hasLearnedMatches) {
+      logger.info('No rulebook match found', { requestId, domain: sanitizedDomain });
 
-                        {msg.model_url && (
-                          <button
-                            onClick={() => handle3DModelLoad(msg.model_url!, msg.model_metadata, msg.highlight_meshes, msg.context_meshes)}
-                            className="indra-btn mt-4 w-full sm:w-auto flex items-center gap-3 pl-3 pr-5 py-2.5 rounded-2xl text-left transition-colors hover:bg-[#E8E8ED]"
-                            style={{ background: T.fill }}
-                          >
-                            <span className="w-9 h-9 rounded-xl flex items-center justify-center bg-white" style={{ color: T.accent }}>
-                              <Box size={18} />
-                            </span>
-                            <span>
-                              <span className="block text-[15px] font-medium leading-tight">{msg.model_metadata?.name ?? "3D model"}</span>
-                              <span className="block text-[13px]" style={{ color: T.mute }}>View in 3D</span>
-                            </span>
-                          </button>
-                        )}
+      const noMatchPayload: Record<string, unknown> = {
+        answer: `**No rulebook match found in the ${sanitizedDomain} domain.**\n\n⚡ INDRA NOTE: Try rephrasing with specific component names or rule keywords. Switch domain if this is a cross-domain query.`,
+        citations: [],
+        intent: 'no_match',
+        code:   'NO_MATCH',
+      };
 
-                        <div className="mt-3 -ml-2">
-                          <button
-                            onClick={() => copyText(msg.id, msg.text)}
-                            aria-label="Copy answer"
-                            className="indra-btn p-2 rounded-lg transition-colors hover:bg-black/5"
-                            style={{ color: T.mute }}
-                          >
-                            {copied === msg.id ? <Check size={16} /> : <Copy size={16} />}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
+      void saveLog({ request_id: requestId, query: trimmed, result: 'no_match', domain: sanitizedDomain, intent, created_at: new Date().toISOString() });
+      res.json(noMatchPayload);
+      return;
+    }
 
-                {isThinking && (
-                  <div className="flex items-center gap-1.5 h-6" role="status" aria-label="Searching the rulebook">
-                    {[0, 1, 2].map((i) => (
-                      <span key={i} className="indra-dot w-2 h-2 rounded-full" style={{ background: T.mute, animation: `indraDot 1.2s ${i * 0.15}s infinite` }} />
-                    ))}
-                    <span className="ml-2 text-[14px]" style={{ color: T.mute }}>Searching the rulebook</span>
-                  </div>
-                )}
-                <div ref={bottomRef} />
-              </div>
-            )}
-          </div>
-        </div>
+    // 4. Build enriched pre-prompt context with graph relationship explanations
+    const filteredRulesText =
+      rerankedRules.length > 4
+        ? await compressRelevantEvidence(trimmed, rerankedRules)
+        : rerankedRules
+            .map(
+              r =>
+                `[Rule ${r.rule_id}${r.section ? ` | Section: ${r.section}` : ''}]\n${r.content}`
+            )
+            .join('\n\n');
 
-        {/* Composer */}
-        <div className="relative z-[1] shrink-0 px-5 pb-5 pt-2" style={{ paddingBottom: "max(1.25rem, env(safe-area-inset-bottom))" }}>
-          <div className="mx-auto max-w-[720px]">
-            <div
-              className="flex items-end gap-2 pl-5 pr-2 py-2 rounded-[26px] bg-[#F2F2F7] transition-shadow focus-within:shadow-[0_0_0_3px_rgba(10,100,216,0.18)]"
-              style={{ border: `1px solid ${T.line}` }}
-            >
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={input}
-                onChange={(e) => setInput(e.target.value.slice(0, MAX_MESSAGE_LENGTH))}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    sendMessage(input);
-                  }
-                }}
-                placeholder="Ask about a rule (e.g., Side impact structure T.3.15)"
-                aria-label="Message"
-                className="flex-1 resize-none bg-transparent py-2 text-[16px] leading-6 focus:outline-none placeholder:text-[#6E6E73]"
-              />
-              <button
-                onClick={() => sendMessage(input)}
-                disabled={isThinking || !input.trim()}
-                aria-label="Send"
-                className="indra-btn shrink-0 w-9 h-9 rounded-full flex items-center justify-center text-white transition-all disabled:cursor-not-allowed"
-                style={{ background: input.trim() && !isThinking ? T.accent : "#D1D1D6" }}
-              >
-                {isThinking ? <Loader2 size={16} className="animate-spin" /> : <ArrowUp size={18} strokeWidth={2.5} />}
-              </button>
-            </div>
-            {input.length > MAX_MESSAGE_LENGTH * 0.8 && (
-              <p className="mt-1.5 text-right text-[12px]" style={{ color: T.mute }}>{input.length} / {MAX_MESSAGE_LENGTH}</p>
-            )}
-          </div>
-        </div>
-      </main>
+    const ruleContext = [
+      filteredRulesText,
+      ...(hasLearnedMatches
+        ? [
+            '\n=== VERIFIED PAST ANSWERS ===',
+            ...learnedMatches.map(l => `Q: ${l.question}\nA: ${l.answer}`),
+          ]
+        : []),
+    ].join('\n\n');
 
-      {/* ── 3D VIEWER ── */}
-      {hasViewer && (
-        <section
-          aria-label="3D viewer"
-          className={`${is3DFullscreen ? "fixed inset-0 z-50" : "fixed inset-0 z-40 md:relative md:inset-auto md:z-auto md:w-1/2"} flex flex-col overflow-hidden indra-pop`}
-          style={{ background: "linear-gradient(180deg,#F5F5F7 0%,#E9E9EE 100%)" }}
-        >
-          <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-between p-4" style={{ paddingTop: "max(1rem, env(safe-area-inset-top))" }}>
-            <button
-              onClick={() => { setActiveModelUrl(null); setIsChassisAssembly(false); }}
-              aria-label="Close 3D viewer"
-              className="indra-btn indra-glass w-10 h-10 rounded-full flex items-center justify-center shadow-sm transition-colors hover:bg-white"
-            >
-              <X size={18} />
-            </button>
-            <button
-              onClick={() => setIs3DFullscreen((f) => !f)}
-              aria-label={is3DFullscreen ? "Exit full screen" : "Full screen"}
-              className="indra-btn indra-glass hidden md:flex w-10 h-10 rounded-full items-center justify-center shadow-sm transition-colors hover:bg-white"
-            >
-              {is3DFullscreen ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
-            </button>
-          </div>
+    const systemPrompt = buildSystemPrompt(intent, ruleContext, trimmed, sanitizedDomain);
+    
+    let answer: string;
 
-          <div className="relative flex-1 w-full h-full">
-            {isChassisAssembly ? (
-              // Render all 9 chassis GLBs aligned at identical coordinates; layer 0 drives camera orbit
-              <ChassisViewer parts={CHASSIS_SUBSYSTEMS} selected={isolatedParts} mode={isolationMode} handles={chassisViewerRefs} />
-            ) : (
-              <model-viewer
-                ref={modelViewerRef}
-                src={activeModelUrl}
-                alt={activeModelMetadata?.name ?? "3D model"}
-                auto-rotate="true"
-                auto-rotate-delay="3000"
-                camera-controls="true"
-                touch-action="pan-y"
-                shadow-intensity="1"
-                style={{ width: "100%", height: "100%", backgroundColor: "transparent", outline: "none" }}
-              />
-            )}
-          </div>
+    // === 6-MODEL PARALLEL BENCHMARK (Toggle via BENCHMARK_MODE=true in Render Env) ===
+    if (process.env.BENCHMARK_MODE === 'true') {
+      const BENCHMARK_CANDIDATES = [
+        'deepseek/deepseek-v4.1-flash-1017',
+        'z-ai/glm-5.3-flash',
+        'tencent/hy4-flash',
+        'anthropic/claude-haiku-4.5',
+        'google/gemini-2.5-flash',
+        'openai/gpt-4o-mini',
+      ];
 
-          {isModelLoading && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none" role="status">
-              <div className="indra-glass flex items-center gap-2 px-4 py-2 rounded-full text-[14px] shadow-sm">
-                <Loader2 size={16} className="animate-spin" />
-                {isChassisAssembly ? `Loading chassis assembly (${loadedChassisCount}/9)` : "Loading model"}
-              </div>
-            </div>
-          )}
+      const benchResults = await Promise.all(
+        BENCHMARK_CANDIDATES.map(async (model) => {
+          const t0 = Date.now();
+          try {
+            const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
+                'Content-Type': 'application/json',
+                'HTTP-Referer': 'https://indra-fb.vercel.app',
+                'X-OpenRouter-Title': 'INDRA 6-Model Benchmark',
+              },
+              body: JSON.stringify({
+                model,
+                temperature: 0.4,
+                provider: { sort: 'price' }, 
+                messages: [{ role: 'user', content: systemPrompt }],
+              }),
+            });
 
-          {activeModelMetadata && !isModelLoading && (
-            <div className="absolute inset-x-0 bottom-0 z-20 p-4" style={{ paddingBottom: "max(1rem, env(safe-area-inset-bottom))" }}>
-              <div className="indra-glass mx-auto max-w-[560px] rounded-[26px] shadow-[0_8px_32px_rgba(0,0,0,0.10)]" style={{ border: "1px solid rgba(255,255,255,.7)" }}>
-                <button
-                  onClick={() => setShowPanel((s) => !s)}
-                  aria-expanded={showPanel}
-                  className="indra-btn w-full flex items-center justify-between px-5 py-3.5 rounded-[26px] text-left"
-                >
-                  <span className="text-[16px] font-semibold tracking-tight truncate">
-                    {isChassisAssembly && isolatedParts.length === 1
-                      ? partLabel(isolatedParts[0])
-                      : activeModelMetadata.name}
-                  </span>
-                  <ChevronDown size={18} className={`shrink-0 transition-transform ${showPanel ? "" : "-rotate-180"}`} style={{ color: T.mute }} />
-                </button>
+            const sec = ((Date.now() - t0) / 1000).toFixed(2);
+            const data = await r.json();
 
-                {showPanel && (
-                  <div className="px-5 pb-4">
-                    {activeChassisDescription && (
-                      <p className="mb-3 text-[13px] leading-relaxed" style={{ color: T.mute }}>
-                        {activeChassisDescription}
-                      </p>
-                    )}
+            if (!r.ok) {
+              return { model, provider: 'ERR', sec, cost: 'ERR', fullText: `ERROR ${r.status}: ${data?.error?.message || JSON.stringify(data)}` };
+            }
 
-                    {highlightMeshes.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
-                        <button
-                          onClick={() => setIsolatedParts([])}
-                          aria-pressed={isolatedParts.length === 0}
-                          className="indra-btn px-3 h-7 rounded-full text-[12px] font-medium transition-colors"
-                          style={isolatedParts.length === 0 ? { background: T.ink, color: "#fff" } : { background: "rgba(0,0,0,.06)" }}
-                        >
-                          All parts
-                        </button>
-                        {highlightMeshes.map((part) => {
-                          const on = isolatedParts.includes(part);
-                          return (
-                            <button
-                              key={part}
-                              aria-pressed={on}
-                              onClick={() =>
-                                setIsolatedParts((p) => (p.includes(part) ? p.filter((x) => x !== part) : [part]))
-                              }
-                              className="indra-btn px-3 h-7 rounded-full text-[12px] font-medium transition-colors"
-                              style={on ? { background: T.accent, color: "#fff" } : { background: "rgba(0,0,0,.06)" }}
-                            >
-                              {partLabel(part)}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+            return {
+              model,
+              provider: data.provider ?? 'auto',
+              sec,
+              cost: data.usage?.cost != null ? `$${data.usage.cost.toFixed(6)}` : 'n/a',
+              fullText: data.choices?.[0]?.message?.content ?? '',
+            };
+          } catch (err) {
+            return { model, provider: 'ERR', sec: ((Date.now() - t0) / 1000).toFixed(2), cost: 'ERR', fullText: `EXCEPTION: ${err instanceof Error ? err.message : String(err)}` };
+          }
+        }),
+      );
 
-                    <div className="mt-4 flex items-center justify-between gap-3">
-                      <div role="group" aria-label="Surrounding parts" className="flex p-0.5 rounded-full" style={{ background: "rgba(0,0,0,.06)" }}>
-                        {(["ghost", "hidden"] as IsolationMode[]).map((m) => (
-                          <button
-                            key={m}
-                            onClick={() => setIsolationMode(m)}
-                            aria-pressed={isolationMode === m}
-                            className="indra-btn px-3 h-7 rounded-full text-[13px] font-medium transition-all"
-                            style={isolationMode === m ? { background: "#fff", boxShadow: "0 1px 3px rgba(0,0,0,.12)" } : { color: T.mute }}
-                          >
-                            {m === "ghost" ? "Faded" : "Hidden"}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="flex gap-1" style={{ color: T.mute }}>
-                        <button
-                          aria-label="Zoom out"
-                          onClick={() => {
-                            if (isChassisAssembly) {
-                              CHASSIS_SUBSYSTEMS.forEach((p) => chassisViewerRefs.current[p.name]?.zoom(-1));
-                            } else {
-                              modelViewerRef.current?.zoom(-1);
-                            }
-                          }}
-                          className="indra-btn p-2 rounded-full transition-colors hover:bg-black/5"
-                        >
-                          <ZoomOut size={17} />
-                        </button>
-                        <button
-                          aria-label="Zoom in"
-                          onClick={() => {
-                            if (isChassisAssembly) {
-                              CHASSIS_SUBSYSTEMS.forEach((p) => chassisViewerRefs.current[p.name]?.zoom(1));
-                            } else {
-                              modelViewerRef.current?.zoom(1);
-                            }
-                          }}
-                          className="indra-btn p-2 rounded-full transition-colors hover:bg-black/5"
-                        >
-                          <ZoomIn size={17} />
-                        </button>
-                        <button
-                          aria-label="Reset view"
-                          onClick={() => {
-                            if (isChassisAssembly) {
-                              CHASSIS_SUBSYSTEMS.forEach((p) => chassisViewerRefs.current[p.name]?.resetTurntableRotation());
-                            } else {
-                              modelViewerRef.current?.resetTurntableRotation();
-                            }
-                          }}
-                          className="indra-btn p-2 rounded-full transition-colors hover:bg-black/5"
-                        >
-                          <RotateCw size={17} />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </section>
-      )}
-    </div>
-  );
+      console.log(`\n================ INDRA 6-MODEL BENCHMARK ================`);
+      console.log(`QUESTION: ${trimmed}`);
+      console.log(`RETRIEVED RULES: ${rerankedRules.map(r => r.rule_id).join(', ')}`);
+      console.log(`---------------------------------------------------------`);
+      for (const item of benchResults) {
+        console.log(`[SUMMARY] ${item.model} | Provider: ${item.provider} | Time: ${item.sec}s | Cost: ${item.cost}`);
+      }
+      console.log(`=========================================================\n`);
+
+      for (const item of benchResults) {
+        console.log(`>>> MODEL: ${item.model} (${item.sec}s | ${item.cost}) <<<\n${item.fullText}\n---------------------------------------------------------`);
+      }
+
+      answer = benchResults.find((r) => r.cost !== 'ERR')?.fullText || 'All benchmark models failed — check Render logs.';
+    } else {
+      // Normal production flow
+      answer = await generate(systemPrompt, false, 0.6);
+    }
+    // === END BENCHMARK BLOCK ===
+
+    const responsePayload: Record<string, unknown> = {
+      answer,
+      intent,
+      citations: rerankedRules.map(r => ({
+        rule_id:    r.rule_id,
+        section:    r.section ?? null,
+        match_role: r.match_role ?? 'vector_primary',
+        content:    r.content,
+        similarity: r.similarity,
+      })),
+    };
+
+    if (hasLearnedMatches) {
+      responsePayload.learned_citations = learnedMatches.map(l => ({
+        question: l.question,
+        answer:   l.answer,
+        source:   l.source,
+      }));
+    }
+
+    // 5. Connect the generated modelPayload to the response output
+    responsePayload.model_url        = modelPayload.model_url;
+    responsePayload.model_metadata   = modelPayload.model_metadata;
+    responsePayload.highlight_meshes = modelPayload.highlight_meshes;
+    responsePayload.context_meshes   = modelPayload.context_meshes;
+    responsePayload.cad_nodes        = modelPayload.cad_nodes;
+
+    writeCache(expandedEmbedding, sanitizedDomain, explicitRuleIds, responsePayload);
+    res.json(responsePayload);
+
+    void saveLog({
+      request_id:              requestId,
+      query:                   trimmed,
+      result:                  'success',
+      domain:                  sanitizedDomain,
+      intent,
+      model_found:             !!modelPayload.model_url,
+      model_name:              modelPayload.model_metadata?.name ?? null,
+      citations_count:         rerankedRules.length,
+      learned_citations_count: learnedMatches.length,
+      cad_nodes_count:         0,
+      highlight_meshes_count:  modelPayload.highlight_meshes.length,
+      context_meshes_count:    modelPayload.context_meshes.length,
+      keyword_cad_hit:         false,
+      cache_written:           true,
+      created_at:              new Date().toISOString(),
+    });
+
+  } catch (error: unknown) {
+    const msg              = error instanceof Error ? error.message : String(error);
+    const isQuotaExhausted = msg.includes('QUOTA_EXHAUSTED');
+    const isEmbedExhausted = msg.includes('EMBED_EXHAUSTED');
+    const isTimeout        = msg.startsWith('TIMEOUT:') || msg.includes('EMBED_TIMEOUT');
+
+    logger.error('Error in /ask_indra', error, { requestId });
+
+    if (isEmbedExhausted) {
+      res.status(503).json({ error: 'Service temporarily unavailable — please try again in a moment.', code: 'EMBED_EXHAUSTED' });
+    } else if (isQuotaExhausted) {
+      res.status(503).json({ error: 'All AI capacity is temporarily at quota limit. Please try again in a minute.', code: 'QUOTA_EXHAUSTED' });
+    } else if (isTimeout) {
+      res.status(504).json({ error: 'The AI took too long to respond. Please try again.', code: 'TIMEOUT' });
+    } else {
+      res.status(500).json({ error: 'The server encountered an error. Please try again.', code: 'INTERNAL_ERROR' });
+    }
+  }
+});
+function isValidLearnedPair(question: string, answer: string): { ok: boolean; reason?: string } {
+  if (!RULE_ID_RE.test(answer)) {
+    return { ok: false, reason: 'answer must reference a rule ID (e.g. [T.3.1.2])' };
+  }
+  if (/^(i (can'?t|cannot|am unable)|as an? (ai|language model)|i don'?t have)/i.test(answer.trim())) {
+    return { ok: false, reason: 'answer appears to be a refusal, not a rule citation' };
+  }
+  if (URL_RE.test(question) || URL_RE.test(answer)) {
+    return { ok: false, reason: 'URLs are not allowed in learned pairs' };
+  }
+  if (CODE_RE.test(answer)) {
+    return { ok: false, reason: 'code blocks are not allowed in learned pairs' };
+  }
+  if (ESC_RE.test(answer)) {
+    return { ok: false, reason: 'escape sequences are not allowed in learned pairs' };
+  }
+  if (detectInjection(question) || detectInjection(answer)) {
+    return { ok: false, reason: 'injection patterns detected' };
+  }
+  if (answer.trim().split(/\s+/).length < 8) {
+    return { ok: false, reason: 'answer is too short to be a valid learned pair' };
+  }
+  return { ok: true };
 }
+
+app.post('/feedback', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+  const authReq   = req as AuthenticatedRequest;
+  const requestId = authReq.requestId;
+  const userId    = authReq.user?.id;
+
+  const { question, answer, domain, rating } = req.body as {
+    question: unknown; answer: unknown; domain: unknown; rating: unknown;
+  };
+
+  if (
+    typeof question !== 'string' || question.trim().length < 2 || question.length > 1000 ||
+    typeof answer   !== 'string' || answer.trim().length < 2   || answer.length > 5000   ||
+    typeof domain   !== 'string' ||
+    !['good', 'bad'].includes(rating as string)
+  ) {
+    res.status(400).json({ error: 'Invalid payload. Check field types and ensure lengths are within limits.', code: 'INVALID_INPUT' });
+    return;
+  }
+
+  const sanitizedDomain = domain.trim();
+  if (!VALID_DOMAINS.includes(sanitizedDomain as ValidDomain)) {
+    res.status(400).json({ error: 'Invalid domain.', code: 'INVALID_DOMAIN' });
+    return;
+  }
+
+  try {
+    const trimmedQuestion = question.trim();
+    const trimmedAnswer   = answer.trim();
+    const dbTasks: Promise<void>[] = [];
+
+    if (rating === 'good') {
+      const check = isValidLearnedPair(trimmedQuestion, trimmedAnswer);
+      if (!check.ok) {
+        logger.warn('[FEEDBACK] Rejected learned pair', { requestId, userId, reason: check.reason });
+        res.status(400).json({ error: `Cannot save learned pair: ${check.reason}.`, code: 'INVALID_LEARNED_PAIR' });
+        return;
+      }
+      dbTasks.push(saveLearnedPair(trimmedQuestion, trimmedAnswer, sanitizedDomain, 'user_feedback'));
+      logger.info('Learned pair saved from feedback', { requestId, userId, question: trimmedQuestion.slice(0, 60) });
+    }
+
+    dbTasks.push(saveLog({
+      request_id: requestId,
+      user_id:    userId,
+      type:       'feedback',
+      question:   trimmedQuestion,
+      domain:     sanitizedDomain,
+      rating,
+      created_at: new Date().toISOString(),
+    }));
+
+    await Promise.all(dbTasks);
+    res.json({ message: rating === 'good' ? 'Answer learned — thanks for the signal!' : 'Feedback noted. We will work to improve.' });
+  } catch (err) {
+    logger.error('Feedback save error', err, { requestId });
+    res.status(500).json({ error: 'Failed to save feedback.', code: 'INTERNAL_ERROR' });
+  }
+});
+
+// ── 3D Model gallery ─────────────────────────────────────────────────────────
+app.get('/models', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+  const { category, limit = '20', offset = '0', search } = req.query;
+  const parsedLimit  = Math.min(Math.max(Number(limit)  || 20, 1), 100);
+  const parsedOffset = Math.max(Number(offset) || 0, 0);
+
+  try {
+    let query = supabase
+      .from('fb_models')
+      .select('id, name, category, thumbnail_url, description, file_size_mb', { count: 'exact' });
+
+    if (category && category !== 'All') query = query.eq('category', category as string);
+    if (search && typeof search === 'string' && search.trim().length > 0) {
+      query = query.ilike('name', `%${search.trim()}%`);
+    }
+
+    const { data, count, error } = await query
+      .order('name')
+      .range(parsedOffset, parsedOffset + parsedLimit - 1);
+
+    if (error) throw error;
+    res.json({ models: data, total: count, has_more: count ? count > parsedOffset + parsedLimit : false });
+  } catch (err) {
+    logger.error('Error fetching models', err);
+    res.status(500).json({ error: 'Failed to fetch model library.', code: 'INTERNAL_ERROR' });
+  }
+});
+
+app.get('/models/:id', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+  const id: string = String(req.params['id'] ?? '');
+  if (!/^[\w-]{1,64}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid model ID.', code: 'INVALID_INPUT' });
+    return;
+  }
+  try {
+    const { data, error } = await supabase
+      .from('fb_models')
+      .select('*, model_rule_tags(rule_id, relevance_score)')
+      .eq('id', id)
+      .single();
+
+    if (error || !data) {
+      res.status(404).json({ error: 'Model not found.', code: 'NOT_FOUND' });
+      return;
+    }
+    res.json(data);
+  } catch (err) {
+    logger.error('Error fetching model by ID', err, { id });
+    res.status(500).json({ error: 'Failed to fetch model details.', code: 'INTERNAL_ERROR' });
+  }
+});
+
+// ── Quiz generation (pointed to formula_bharat_rules) ────────────────────────
+app.get('/quiz', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+  const { domain = 'General', count = '3' } = req.query;
+  const questionCount = Math.min(Math.max(Number(count) || 3, 1), 10);
+
+  if (!VALID_DOMAINS.includes((domain as string).trim() as ValidDomain)) {
+    res.status(400).json({ error: 'Invalid domain.', code: 'INVALID_DOMAIN' });
+    return;
+  }
+
+  try {
+    const { data: rawChunks } = await supabase
+      .from('formula_bharat_rules')
+      .select('rule_id, rule_text')
+      .limit(questionCount * 3);
+
+    const chunks = (rawChunks ?? []).map(c => ({
+      rule_id: c.rule_id,
+      content: c.rule_text,
+    }));
+
+    if (chunks.length === 0) {
+      res.status(404).json({ error: 'No rulebook content found for this domain.', code: 'NOT_FOUND' });
+      return;
+    }
+
+    const context = chunks.map(c => `[${c.rule_id}] ${c.content}`).join('\n\n');
+    const prompt  = `You are a technical regulations examiner. Based on the regulation excerpts below, generate exactly ${questionCount} multiple-choice quiz questions. Each question must test specific technical knowledge from the rules.
+
+Return ONLY a JSON array with this exact structure (no markdown, no explanation):
+
+[
+  {
+    "question": "...",
+    "options": ["A", "B", "C", "D"],
+    "correctAnswer": 0,
+    "explanation": "Rule X.Y.Z states: ...",
+    "rule_id": "X.Y.Z"
+  }
+]
+
+correctAnswer is the 0-based index of the correct option.
+
+REGULATION EXCERPTS:
+${context}`;
+
+    const raw       = await generate(prompt, true, 0.4);
+    const cleaned   = raw.replace(/```json|```/g, '').trim();
+    let questions: unknown;
+    try {
+      questions = JSON.parse(cleaned);
+    } catch (e) {
+      logger.error('Quiz JSON parse failed', e, { preview: cleaned.slice(0, 200) });
+      res.status(502).json({ error: 'Quiz generation returned invalid JSON.', code: 'INVALID_LLM_JSON' });
+      return;
+    }
+
+    if (!Array.isArray(questions)) {
+      res.status(502).json({ error: 'Quiz generation did not return an array.', code: 'INVALID_LLM_STRUCTURE' });
+      return;
+    }
+
+    interface RawQuestion { question?: unknown; options?: unknown; correctAnswer?: unknown; explanation?: unknown; rule_id?: unknown; }
+    const validQuestions: { question: string; options: string[]; explanation: string; rule_id: string }[] = [];
+    for (const q of questions as RawQuestion[]) {
+      if (
+        typeof q.question !== 'string' || q.question.trim().length < 5 ||
+        !Array.isArray(q.options) || q.options.length < 2 ||
+        !q.options.every(o => typeof o === 'string' && o.trim().length > 0) ||
+        typeof q.correctAnswer !== 'number' || q.correctAnswer < 0 || q.correctAnswer >= q.options.length
+      ) {
+        logger.warn('Quiz: dropping malformed question', { q });
+        continue;
+      }
+      validQuestions.push({
+        question:    q.question,
+        options:     q.options as string[],
+        explanation: typeof q.explanation === 'string' ? q.explanation : '',
+        rule_id:     typeof q.rule_id === 'string' ? q.rule_id : '',
+      });
+    }
+
+    if (validQuestions.length === 0) {
+      res.status(502).json({ error: 'Quiz generation produced no valid questions.', code: 'NO_VALID_QUESTIONS' });
+      return;
+    }
+
+    res.json({
+      questions: validQuestions,
+      domain,
+      generated: true,
+      _meta: { generated_count: validQuestions.length, requested_count: questionCount },
+    });
+  } catch (err) {
+    logger.error('Quiz generation error', err);
+    res.status(500).json({ error: 'Failed to generate quiz questions.', code: 'INTERNAL_ERROR' });
+  }
+});
+
+// ============================================================================
+// ── 16. ERROR HANDLING & STARTUP
+// ============================================================================
+
+app.use((_req: Request, res: Response): void => {
+  res.status(404).json({ error: 'Route not found.', code: 'NOT_FOUND' });
+});
+
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+app.use((error: Error, _req: Request, res: Response, _next: NextFunction): void => {
+  logger.error('Unhandled error', error);
+  res.status(500).json({ error: 'Something went wrong. Please try again.', code: 'INTERNAL_ERROR' });
+});
+
+app.listen(PORT, () => {
+  console.log(`\n🚀  INDRA GraphRAG Backend v15.1.0-graph-dev`);
+  console.log(`🌐  http://localhost:${PORT}`);
+  console.log(`🌍  Environment  : ${IS_PROD ? 'PRODUCTION' : 'development'}`);
+  console.log(`⚠️   Auth         : BYPASSED — all requests accepted as dev@local (admin)`);
+  console.log(`⚠️   3D Layer     : PARTIALLY DISCONNECTED — mesh data suppressed in responses`);
+  console.log(`🛡️   Security     : Helmet + Rate Limiting + Injection Guard (still active)`);
+  console.log(
+  `🔑  OpenRouter   : ${OPENROUTER_API_KEY ? 'configured' : 'MISSING'} (${OPENROUTER_SYNTHESIS_MODELS.join(' → ')})`
+);
+  console.log(`🔀  Rerank chain : Cohere rerank-v3.5 → Gemini fallback → cosine similarity`);
+  console.log(`🧠  Embed model  : nomic-embed-text-v1.5 (Nomic Atlas 768d)`);
+  console.log(`🕸️   Graph DB     : formula_bharat_rules (match_multi_rules_with_graph)`);
+  console.log(`⚡  Cache        : Semantic in-memory | TTL: ${CONFIG.CACHE_TTL_MS / 60000}min | Max: ${CONFIG.CACHE_MAX_ENTRIES} entries\n`);
+});
