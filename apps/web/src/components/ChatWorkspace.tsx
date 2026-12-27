@@ -1,12 +1,12 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, type ReactNode } from "react";
 import {
   ArrowUp, Copy, Check, Box, Maximize2, Minimize2, ZoomIn, ZoomOut, RotateCw,
   X, Plus, AlertCircle, Loader2, ChevronDown,
 } from "lucide-react";
-import ChassisViewer, { loadChassisParts } from "./Chassisviewer";
+import ChassisViewer, { loadChassisParts, loadModuleParts, type AssemblyPart } from "./Chassisviewer";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TYPES & CONFIG (backend contract unchanged)
+// TYPES & CONFIG
 // ─────────────────────────────────────────────────────────────────────────────
 declare global {
   namespace JSX {
@@ -19,42 +19,152 @@ declare global {
 const getEnvVar = (key: string, fallback = "") => (import.meta as any).env?.[key] || fallback;
 const API_URL = getEnvVar("VITE_API_URL", "http://localhost:8000");
 const MAX_MESSAGE_LENGTH = 1000;
+const REQUEST_TIMEOUT_MS = 60_000;
+const isDesktop = () => window.matchMedia("(min-width: 768px)").matches;
 
-interface Citation { rule_id: string; content: string; }
-interface CadNode { rule_id: string; cad_node_name: string; relevance_score?: number; }
-interface ModelMetadata { name: string; category: string; tags: string[]; description?: string; fileSize?: string; cad_nodes?: CadNode[]; }
-interface Message {
-  id: string; role: "user" | "bot" | "error"; text: string; citations?: Citation[];
-  model_url?: string; model_metadata?: ModelMetadata; cad_nodes?: CadNode[];
-  highlight_meshes?: string[]; context_meshes?: string[]; timestamp: number;
-  retryText?: string;
+interface Citation {
+  rule_id?: string;
+  section?: string;
+  content: string;
 }
+
+interface CadNode {
+  rule_id: string;
+  cad_node_name: string;
+  relevance_score?: number;
+}
+
+interface ModelMetadata {
+  name: string;
+  category: string;
+  tags: string[];
+  description?: string;
+  fileSize?: string;
+  cad_nodes?: CadNode[];
+}
+
+interface Message {
+  id: string;
+  role: "user" | "bot" | "error";
+  text: string;
+  citations?: Citation[];
+  model_url?: string;
+  model_metadata?: ModelMetadata;
+  cad_nodes?: CadNode[];
+  highlight_meshes?: string[];
+  context_meshes?: string[];
+  timestamp: number;
+  retryText?: string;
+  focus_parts?: string[];
+}
+
 type IsolationMode = "ghost" | "hidden";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 9 FORMULA BHARAT CHASSIS SUBSYSTEMS (Synced with Supabase fb_models + jsDelivr)
+// MODULE REGISTRY (Formula Bharat + Weekly Learning Modules)
 // ─────────────────────────────────────────────────────────────────────────────
-interface ChassisSubsystem {
-  name: string;
+interface WorkspaceModule {
+  id: string;
   label: string;
-  model_url: string;
-  description: string;
+  endpoint: string;
+  subtitle: string;
+  placeholder: string;
+  thinkingText: string;
+  viewerButtonLabel: string;
+  heroButtonLabel: string;
+  assemblyTitle: string;
+  assemblyDescription: string;
 }
 
-const CHASSIS_SUBSYSTEMS: ChassisSubsystem[] = []; // filled from Supabase
-
-const CHASSIS_FULL_DESCRIPTION =
-  "Complete Formula Bharat Spaceframe Chassis (Section T.3 Primary Structure) — 9 compliant structural sub-assemblies.";
+const MODULES: WorkspaceModule[] = [
+  {
+    id: "fb",
+    label: "Formula Bharat",
+    endpoint: "/ask_indra",
+    subtitle: "Every rulebook question, answered with the rule and the part.",
+    placeholder: "Ask about a rule (e.g., Side impact structure T.3.15)",
+    thinkingText: "Searching the rulebook",
+    viewerButtonLabel: "3D Chassis",
+    heroButtonLabel: "Explore 3D Chassis Assembly",
+    assemblyTitle: "Formula Bharat Spaceframe Chassis",
+    assemblyDescription:
+      "Complete Formula Bharat Spaceframe Chassis (Section T.3 Primary Structure) — 9 compliant structural sub-assemblies.",
+  },
+  {
+    id: "ppe",
+    label: "Piston Engine",
+    endpoint: "/ask_module/ppe",
+    subtitle: "Reciprocating piston-propeller aircraft engines, explained from first principles.",
+    placeholder: "Ask about piston engines (e.g., Why use sodium-filled valves?)",
+    thinkingText: "Searching module notes",
+    viewerButtonLabel: "3D Engine",
+    heroButtonLabel: "Explore 3D Piston Engine",
+    assemblyTitle: "Reciprocating Piston-Propeller Engine",
+    assemblyDescription:
+      "Reciprocating Piston-Propeller Aircraft Engine — interactive multi-part 3D assembly.",
+  },
+];
 
 const cleanKey = (s: string) => s.toLowerCase().replace(/%20/g, "").replace(/[^a-z0-9]/g, "");
 
-const findMatchingChassisPart = (urlOrName?: string | null): ChassisSubsystem | undefined => {
-  if (!urlOrName) return undefined;
+const findMatchingPart = (parts: AssemblyPart[], urlOrName?: string | null): AssemblyPart | undefined => {
+  if (!urlOrName || parts.length === 0) return undefined;
   const target = cleanKey(urlOrName);
-  return [...CHASSIS_SUBSYSTEMS]
+  if (!target) return undefined;
+  return [...parts]
     .sort((a, b) => b.name.length - a.name.length)
-    .find((s) => target.includes(cleanKey(s.name)));
+    .find((s) => {
+      const name = cleanKey(s.name);
+      return !!name && (target.includes(name) || (target.length >= 3 && name.includes(target)));
+    });
 };
+
+// Minimal Markdown (headings, lists, bold, code) plus citation tokens, with no extra dependency.
+// Matches [CITE:x], [Section: x], [Rule x] and bare rule IDs such as [T.3.14.1] or [T.3.1, T.3.2].
+const RULE_ID = String.raw`[A-Z]{1,3}\.?\d+(?:\.\d+)+`;
+const INLINE_RE = new RegExp(
+  String.raw`\*\*(.+?)\*\*|\x60([^\x60]+)\x60|\[(?:(?:CITE:|Section:|Rule )\s*([^\]]+)|(${RULE_ID}(?:\s*[,;]\s*${RULE_ID})*))\]`,
+  "g",
+);
+
+type RenderCite = (value: string, key: string) => ReactNode;
+
+const renderInline = (text: string, cite: RenderCite, prefix: string): ReactNode[] => {
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(INLINE_RE)) {
+    const at = m.index ?? 0;
+    const key = `${prefix}-${at}`;
+    if (at > last) out.push(text.slice(last, at));
+    const [whole, bold, code, tagged, bare] = m;
+    if (bold) out.push(<strong key={key}>{renderInline(bold, cite, key)}</strong>);
+    else if (code) out.push(<code key={key} className="font-mono text-[0.9em]">{code}</code>);
+    else {
+      const values = tagged ? [tagged.split("|")[0].trim()] : bare.split(/[,;]/).map((v) => v.trim());
+      values.forEach((v, i) => out.push(cite(v, `${key}-${i}`)));
+    }
+    last = at + whole.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+};
+
+const renderRich = (text: string, cite: RenderCite): ReactNode =>
+  text.split("\n").map((line, i) => {
+    const heading = line.match(/^\s*#{1,6}\s+(.*)$/);
+    const item = line.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    if (heading) return <p key={i} className="font-semibold mt-2">{renderInline(heading[1], cite, `${i}`)}</p>;
+    if (item) {
+      return (
+        <div key={i} className="flex gap-2" style={{ paddingLeft: item[1].length * 6 }}>
+          <span className="shrink-0">{/\d/.test(item[2]) ? item[2] : "•"}</span>
+          <span>{renderInline(item[3], cite, `${i}`)}</span>
+        </div>
+      );
+    }
+    if (!line.trim()) return <div key={i} className="h-3" />;
+    return <p key={i}>{renderInline(line, cite, `${i}`)}</p>;
+  });
 
 // Ambient opening animation
 type Floater = { t: string; x: number; y: number; r: number; s: number; o: number; kind: "key" | "code" | "q" | "mark"; m?: boolean };
@@ -90,47 +200,57 @@ const T = {
   fill: "#F2F2F7", accent: "#0A64D8",
 };
 
-// Linear RGBA for translucent blue surrounding context (#3B82F6 at 25% opacity)
 const CONTEXT_BLUE: [number, number, number, number] = [0.045, 0.22, 0.93, 0.25];
 const HIDDEN_RGBA: [number, number, number, number] = [0, 0, 0, 0];
 
 export default function IndraWorkspace() {
+  // ── Module state ──
+  const [activeModuleId, setActiveModuleId] = useState<string>("fb");
+  const currentModule = MODULES.find((m) => m.id === activeModuleId) ?? MODULES[0];
+
   // ── Chat state ──
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
-  const [openCite, setOpenCite] = useState<{ msg: string; rule: string } | null>(null);
+  const [openCite, setOpenCite] = useState<{ msg: string; key: string } | null>(null);
 
   // ── 3D state ──
+  const [moduleParts, setModuleParts] = useState<AssemblyPart[]>([]);
   const [activeModelUrl, setActiveModelUrl] = useState<string | null>(null);
   const [activeModelMetadata, setActiveModelMetadata] = useState<ModelMetadata | null>(null);
-  const [isChassisAssembly, setIsChassisAssembly] = useState(false);
+  const [isMultiPartAssembly, setIsMultiPartAssembly] = useState(false);
   const [highlightMeshes, setHighlightMeshes] = useState<string[]>([]);
   const [contextMeshes, setContextMeshes] = useState<string[]>([]);
   const [isolatedParts, setIsolatedParts] = useState<string[]>([]);
   const [isolationMode, setIsolationMode] = useState<IsolationMode>("ghost");
-  const [loadedChassisCount, setLoadedChassisCount] = useState(0);
   const [isModelLoading, setIsModelLoading] = useState(false);
   const [is3DFullscreen, setIs3DFullscreen] = useState(false);
   const [showPanel, setShowPanel] = useState(true);
-  const [partsReady, setPartsReady] = useState(false);
+  const [viewerKey, setViewerKey] = useState(0); // bumping this remounts the viewer (Reset view)
+
+  // Load multi-part .glb assembly for the active module
   useEffect(() => {
-    loadChassisParts().then((rows) => {
-      CHASSIS_SUBSYSTEMS.splice(0, CHASSIS_SUBSYSTEMS.length, ...rows);
-      setPartsReady(rows.length > 0);
+    let cancelled = false;
+    setModuleParts([]);
+    const loader = activeModuleId === "fb" ? loadChassisParts() : loadModuleParts(activeModuleId);
+    loader.then((rows) => {
+      if (!cancelled) setModuleParts(rows);
     });
-  }, []);
+    return () => { cancelled = true; };
+  }, [activeModuleId]);
 
   // ── Refs ──
   const bottomRef = useRef<HTMLDivElement>(null);
   const modelViewerRef = useRef<any>(null);
-  const chassisViewerRefs = useRef<Record<string, any>>({});
-  const chassisOriginalMatsRef = useRef<Record<string, Map<number, { color: number[]; alphaMode: string }>>>({});
+  const assemblyViewerRefs = useRef<Record<string, any>>({});
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
   const originalMaterialsRef = useRef<Map<string, number[]>>(new Map());
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, isThinking]);
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, isThinking]);
 
   // Auto-grow composer
   useEffect(() => {
@@ -148,7 +268,7 @@ export default function IndraWorkspace() {
       if (is3DFullscreen) setIs3DFullscreen(false);
       else {
         setActiveModelUrl(null);
-        setIsChassisAssembly(false);
+        setIsMultiPartAssembly(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -156,117 +276,7 @@ export default function IndraWorkspace() {
   }, [activeModelUrl, is3DFullscreen]);
 
   // ─────────────────────────────────────────────────────────────────────────
-  // 9-PART CHASSIS ASSEMBLY MATERIAL LOGIC (Original CAD color vs. Blue Context)
-  // ─────────────────────────────────────────────────────────────────────────
-  const cacheChassisLayerMaterials = useCallback((partName: string, mv: any) => {
-    if (!mv?.model?.materials) return;
-    if (!chassisOriginalMatsRef.current[partName]) {
-      const matMap = new Map<number, { color: number[]; alphaMode: string }>();
-      mv.model.materials.forEach((mat: any, i: number) => {
-        const base = mat.pbrMetallicRoughness?.baseColorFactor ?? [0.75, 0.75, 0.78, 1];
-        matMap.set(i, {
-          color: [...base],
-          alphaMode: mat.getAlphaMode ? mat.getAlphaMode() : "OPAQUE",
-        });
-      });
-      chassisOriginalMatsRef.current[partName] = matMap;
-    }
-  }, []);
-
-  const applyChassisAssemblyStates = useCallback(() => {
-    if (!isChassisAssembly) return;
-    const showAllOriginal = isolatedParts.length === 0;
-
-    CHASSIS_SUBSYSTEMS.forEach((part) => {
-      const mv = chassisViewerRefs.current[part.name];
-      if (!mv?.model?.materials) return;
-
-      cacheChassisLayerMaterials(part.name, mv);
-      const savedMap = chassisOriginalMatsRef.current[part.name];
-      const isFocused = showAllOriginal || isolatedParts.includes(part.name);
-
-      mv.model.materials.forEach((mat: any, i: number) => {
-        const orig = savedMap?.get(i);
-        if (isFocused) {
-          // Restore original CAD color & opacity
-          if (orig) {
-            mat.pbrMetallicRoughness.setBaseColorFactor(orig.color);
-            mat.setAlphaMode(orig.alphaMode || "OPAQUE");
-          } else {
-            mat.setAlphaMode("OPAQUE");
-          }
-        } else {
-          // Surrounding chassis context -> translucent blue (or hidden)
-          mat.pbrMetallicRoughness.setBaseColorFactor(
-            isolationMode === "hidden" ? HIDDEN_RGBA : CONTEXT_BLUE
-          );
-          mat.setAlphaMode("BLEND");
-        }
-      });
-    });
-  }, [isChassisAssembly, isolatedParts, isolationMode, cacheChassisLayerMaterials]);
-
-  useEffect(() => {
-    if (activeModelUrl && isChassisAssembly) applyChassisAssemblyStates();
-  }, [activeModelUrl, isChassisAssembly, applyChassisAssemblyStates]);
-
-  // Attach load listeners to all 9 <model-viewer> layers when chassis assembly opens
-  useEffect(() => {
-    if (!activeModelUrl || !isChassisAssembly) return;
-    const cleanups: (() => void)[] = [];
-
-    CHASSIS_SUBSYSTEMS.forEach((part) => {
-      const mv = chassisViewerRefs.current[part.name];
-      if (!mv) return;
-
-      const onLoad = () => {
-        cacheChassisLayerMaterials(part.name, mv);
-        setLoadedChassisCount((c) => {
-          const next = c + 1;
-          if (next >= 1) setIsModelLoading(false);
-          return next;
-        });
-        applyChassisAssemblyStates();
-      };
-
-      const onErr = () => setIsModelLoading(false);
-
-      // If already loaded from cache
-      if (mv.loaded) {
-        onLoad();
-      } else {
-        mv.addEventListener("load", onLoad);
-        mv.addEventListener("error", onErr);
-        cleanups.push(() => {
-          mv.removeEventListener("load", onLoad);
-          mv.removeEventListener("error", onErr);
-        });
-      }
-    });
-
-    return () => cleanups.forEach((fn) => fn());
-  }, [activeModelUrl, isChassisAssembly, cacheChassisLayerMaterials, applyChassisAssemblyStates]);
-
-  // Sync camera orbit across all 9 stacked chassis layers so orbiting layer 0 orbits the entire car smoothly
-  const handleChassisCameraChange = useCallback(() => {
-    const primaryMv = chassisViewerRefs.current[CHASSIS_SUBSYSTEMS[0].name];
-    if (!primaryMv) return;
-    const orbit = primaryMv.getCameraOrbit?.();
-    const target = primaryMv.getCameraTarget?.();
-    const fov = primaryMv.getFieldOfView?.();
-
-    CHASSIS_SUBSYSTEMS.slice(1).forEach((part) => {
-      const siblingMv = chassisViewerRefs.current[part.name];
-      if (!siblingMv) return;
-      if (orbit) siblingMv.cameraOrbit = `${orbit.theta}rad ${orbit.phi}rad ${orbit.radius}m`;
-      if (target) siblingMv.cameraTarget = `${target.x}m ${target.y}m ${target.z}m`;
-      if (fov) siblingMv.fieldOfView = `${fov}deg`;
-      siblingMv.jumpCameraToGoal?.();
-    });
-  }, []);
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // SINGLE-MODEL FALLBACK MATERIAL LOGIC (for non-chassis models)
+  // SINGLE-MODEL FALLBACK MATERIAL LOGIC (for modules with a single .glb)
   // ─────────────────────────────────────────────────────────────────────────
   const matchesMeshName = (matName: string, targets: string[]) => {
     if (targets.length === 0) return false;
@@ -276,7 +286,7 @@ export default function IndraWorkspace() {
   };
 
   const applySingleModelStates = useCallback(() => {
-    if (isChassisAssembly) return;
+    if (isMultiPartAssembly) return;
     const mv = modelViewerRef.current;
     if (!mv?.model?.materials) return;
     const activeTargets = isolatedParts.length > 0 ? isolatedParts : highlightMeshes;
@@ -286,7 +296,7 @@ export default function IndraWorkspace() {
       const matName = mat.name || `Unnamed_Material_${i}`;
       mat.name = matName;
       const origColor = originalMaterialsRef.current.get(matName) ?? [0.8, 0.8, 0.8, 1];
-      if (matchesMeshName(matName, activeTargets)) {
+      if (activeTargets.length === 0 || matchesMeshName(matName, activeTargets)) {
         mat.pbrMetallicRoughness.setBaseColorFactor(origColor);
         mat.setAlphaMode("OPAQUE");
       } else if (matchesMeshName(matName, siblingTargets)) {
@@ -300,14 +310,14 @@ export default function IndraWorkspace() {
         mat.setAlphaMode("BLEND");
       }
     });
-  }, [isChassisAssembly, isolatedParts, highlightMeshes, contextMeshes, isolationMode]);
+  }, [isMultiPartAssembly, isolatedParts, highlightMeshes, contextMeshes, isolationMode]);
 
   useEffect(() => {
-    if (activeModelUrl && !isChassisAssembly) applySingleModelStates();
-  }, [applySingleModelStates, activeModelUrl, isChassisAssembly]);
+    if (activeModelUrl && !isMultiPartAssembly) applySingleModelStates();
+  }, [applySingleModelStates, activeModelUrl, isMultiPartAssembly]);
 
   useEffect(() => {
-    if (isChassisAssembly) return;
+    if (isMultiPartAssembly) return;
     const mv = modelViewerRef.current;
     if (!mv) return;
     const handleModelReady = () => {
@@ -328,51 +338,75 @@ export default function IndraWorkspace() {
       mv.removeEventListener("load", handleModelReady);
       mv.removeEventListener("error", handleError);
     };
-  }, [activeModelUrl, isChassisAssembly, applySingleModelStates]);
+  }, [activeModelUrl, isMultiPartAssembly, applySingleModelStates, viewerKey]);
 
   // ── Actions ──
-  const openChassisViewer = (focusedPartName?: string) => {
-    if (!partsReady) return;
-    setIsChassisAssembly(true);
-    setLoadedChassisCount(0);
-    setActiveModelUrl(CHASSIS_SUBSYSTEMS[0].model_url);
+  const openAssemblyViewer = (focusedPartNames?: string[]) => {
+    if (moduleParts.length === 0) return;
+    setIsMultiPartAssembly(true);
+    setActiveModelUrl(moduleParts[0].model_url);
     setActiveModelMetadata({
-      name: "Formula Bharat Spaceframe Chassis",
-      category: "chassis",
-      tags: ["T.3", "Primary Structure"],
-      description: CHASSIS_FULL_DESCRIPTION,
+      name: currentModule.assemblyTitle,
+      category: currentModule.id,
+      tags: [],
+      description: currentModule.assemblyDescription,
     });
-    setHighlightMeshes(CHASSIS_SUBSYSTEMS.map((s) => s.name));
+    setHighlightMeshes(moduleParts.map((s) => s.name));
     setContextMeshes([]);
-    setIsolatedParts(focusedPartName ? [focusedPartName] : []);
+    setIsolatedParts(focusedPartNames?.length ? focusedPartNames : []);
     setIsModelLoading(false);
     setShowPanel(true);
   };
 
   const handle3DModelLoad = (url: string, meta?: ModelMetadata, highlights: string[] = [], contexts: string[] = []) => {
-    // Check if the returned model belongs to our 9-part Chassis assembly
-    const matchedPart =
-      findMatchingChassisPart(url) ||
-      findMatchingChassisPart(meta?.name) ||
-      highlights.map((h) => findMatchingChassisPart(h)).find(Boolean);
+    // Check if the returned model belongs to the active module's multi-part assembly
+    const matchedParts = [
+      ...highlights.map((h) => findMatchingPart(moduleParts, h)),
+      ...(meta?.tags ?? []).map((t) => findMatchingPart(moduleParts, t)),
+      findMatchingPart(moduleParts, url),
+      findMatchingPart(moduleParts, meta?.name),
+    ].filter((p): p is AssemblyPart => !!p);
 
-    const isChassisCategory = meta?.category?.toLowerCase() === "chassis" || !!matchedPart;
+    const uniqueNames = [...new Set(matchedParts.map((p) => p.name))];
+    const belongsToAssembly =
+      moduleParts.length > 0 &&
+      (uniqueNames.length > 0 ||
+        meta?.category?.toLowerCase() === (activeModuleId === "fb" ? "chassis" : activeModuleId));
 
-    if (isChassisCategory) {
-      openChassisViewer(matchedPart?.name);
+    if (belongsToAssembly) {
+      openAssemblyViewer(uniqueNames);
       return;
     }
 
-    // Fallback for non-chassis single models
-    setIsChassisAssembly(false);
-    originalMaterialsRef.current.clear();
+    // Fallback for single-GLB models
+    const needsLoad = isMultiPartAssembly || url !== activeModelUrl;
+    setIsMultiPartAssembly(false);
+    if (needsLoad) originalMaterialsRef.current.clear();
     setActiveModelUrl(url);
     setActiveModelMetadata(meta ?? null);
     setHighlightMeshes(highlights);
     setContextMeshes(contexts);
     setIsolatedParts([]);
-    setIsModelLoading(true);
+    setIsModelLoading(needsLoad);
     setShowPanel(true);
+  };
+
+  const newChat = () => {
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setIsThinking(false);
+    setMessages([]);
+    setActiveModelUrl(null);
+    setIsMultiPartAssembly(false);
+    setIs3DFullscreen(false);
+    setOpenCite(null);
+    textareaRef.current?.focus();
+  };
+
+  const switchModule = (nextId: string) => {
+    if (nextId === activeModuleId) return;
+    setActiveModuleId(nextId);
+    newChat();
   };
 
   const sendMessage = async (text: string, isRetry = false) => {
@@ -387,44 +421,127 @@ export default function IndraWorkspace() {
     setOpenCite(null);
     setIsThinking(true);
 
+    const isFB = activeModuleId === "fb";
+    const controller = new AbortController();
+    requestRef.current = controller;
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
     try {
-      const res = await fetch(`${API_URL}/ask_indra`, {
+      const res = await fetch(`${API_URL}${currentModule.endpoint}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getEnvVar("VITE_API_AUTH_TOKEN")}` },
-        body: JSON.stringify({ message: sanitized, domain: "Formula Bharat 2027 Full" }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+        body: JSON.stringify(
+          isFB ? { message: sanitized, domain: "Formula Bharat 2027 Full" } : { message: sanitized }
+        ),
       });
-      if (!res.ok) throw new Error("Couldn't reach the rulebook service. Check your connection and try again.");
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error ?? `The request failed (${res.status}). Please try again.`);
+      }
       const data = await res.json();
+      if (requestRef.current !== controller) return; // chat was reset or module switched
 
-      // Also detect if user asked directly about a chassis part even if backend didn't attach model_url yet
-      const queriedChassisPart = findMatchingChassisPart(sanitized);
-      const isGeneralChassisQuery = /\bchassis\b|\bspaceframe\b/i.test(sanitized);
-      const resolvedModelUrl =
-        data.model_url ||
-        (queriedChassisPart ? queriedChassisPart.model_url : isGeneralChassisQuery ? CHASSIS_SUBSYSTEMS[0].model_url : undefined);
+      if (isFB) {
+        // Formula Bharat flow (unchanged)
+        const queriedChassisPart = findMatchingPart(moduleParts, sanitized);
+        const isGeneralChassisQuery = /\bchassis\b|\bspaceframe\b/i.test(sanitized);
+        const resolvedModelUrl =
+          data.model_url ||
+          (queriedChassisPart
+            ? queriedChassisPart.model_url
+            : isGeneralChassisQuery && moduleParts[0]
+              ? moduleParts[0].model_url
+              : undefined);
 
+        const hit: AssemblyPart | undefined =
+          queriedChassisPart ?? data.highlight_meshes?.map((h: string) => findMatchingPart(moduleParts, h)).find(Boolean);
+        const focusParts = hit || isGeneralChassisQuery ? (hit ? [hit.name] : []) : undefined;
+        const buttonUrl = resolvedModelUrl ?? hit?.model_url;
+
+        setMessages((p) => [
+          ...p,
+          {
+            id: crypto.randomUUID(),
+            role: "bot",
+            text: data.answer,
+            citations: data.citations,
+            model_url: buttonUrl,
+            focus_parts: focusParts,
+            model_metadata:
+              data.model_metadata ??
+              (buttonUrl ? { name: currentModule.assemblyTitle, category: "chassis", tags: [] } : undefined),
+            highlight_meshes: data.highlight_meshes ?? (queriedChassisPart ? [queriedChassisPart.name] : []),
+            context_meshes: data.context_meshes ?? [],
+            timestamp: Date.now(),
+          },
+        ]);
+
+        // On phones the viewer covers the answer, so it opens only when tapped
+        if (isDesktop()) {
+          if (focusParts) openAssemblyViewer(focusParts);
+          else if (resolvedModelUrl) handle3DModelLoad(resolvedModelUrl, data.model_metadata, data.highlight_meshes, data.context_meshes);
+        }
+      } else {
+        // Weekly Learning Module flow (multi-part .glb assembly or single .glb)
+        const matchedFromBackend = [
+          ...(data.highlight_meshes ?? []),
+          ...(data.model_metadata?.tags ?? []),
+        ]
+          .map((name: string) => findMatchingPart(moduleParts, name))
+          .filter((p): p is AssemblyPart => !!p);
+
+        const matchedFromQuery = findMatchingPart(moduleParts, sanitized);
+        const focusedNames = [...new Set([
+          ...matchedFromBackend.map((p) => p.name),
+          ...(matchedFromQuery ? [matchedFromQuery.name] : []),
+        ])];
+
+        const resolvedModelUrl =
+          data.model_url || (focusedNames.length > 0 && moduleParts[0] ? moduleParts[0].model_url : undefined);
+
+        setMessages((p) => [
+          ...p,
+          {
+            id: crypto.randomUUID(),
+            role: "bot",
+            text: data.answer,
+            citations: data.citations,
+            model_url: resolvedModelUrl,
+            focus_parts: focusedNames.length > 0 && moduleParts.length > 0 ? focusedNames : undefined,
+            model_metadata:
+              data.model_metadata ??
+              (resolvedModelUrl ? { name: currentModule.assemblyTitle, category: activeModuleId, tags: focusedNames } : undefined),
+            highlight_meshes: focusedNames.length > 0 ? focusedNames : (data.highlight_meshes ?? []),
+            context_meshes: data.context_meshes ?? [],
+            timestamp: Date.now(),
+          },
+        ]);
+
+        if (!isDesktop()) {
+          // opens from the "View in 3D" button instead
+        } else if (focusedNames.length > 0 && moduleParts.length > 0) {
+          openAssemblyViewer(focusedNames);
+        } else if (resolvedModelUrl) {
+          handle3DModelLoad(resolvedModelUrl, data.model_metadata, data.highlight_meshes, data.context_meshes);
+        }
+      }
+    } catch (err: any) {
+      if (requestRef.current !== controller) return;
+      const text = controller.signal.aborted
+        ? "That took too long. Please try again."
+        : err instanceof TypeError
+          ? "Couldn't reach the service. Check your connection and try again."
+          : err.message;
       setMessages((p) => [
         ...p,
-        {
-          id: crypto.randomUUID(),
-          role: "bot",
-          text: data.answer,
-          citations: data.citations,
-          model_url: resolvedModelUrl,
-          model_metadata: data.model_metadata ?? (resolvedModelUrl ? { name: "Formula Bharat Spaceframe Chassis", category: "chassis", tags: [] } : undefined),
-          highlight_meshes: data.highlight_meshes ?? (queriedChassisPart ? [queriedChassisPart.name] : []),
-          context_meshes: data.context_meshes ?? [],
-          timestamp: Date.now(),
-        },
+        { id: crypto.randomUUID(), role: "error", text, retryText: sanitized, timestamp: Date.now() },
       ]);
-
-      const hit = queriedChassisPart ?? data.highlight_meshes?.map(findMatchingChassisPart).find(Boolean);
-      if (hit || isGeneralChassisQuery) openChassisViewer(hit?.name);
-      else if (resolvedModelUrl) handle3DModelLoad(resolvedModelUrl, data.model_metadata, data.highlight_meshes, data.context_meshes);
-    } catch (err: any) {
-      setMessages((p) => [...p, { id: crypto.randomUUID(), role: "error", text: err.message, retryText: sanitized, timestamp: Date.now() }]);
     } finally {
-      setIsThinking(false);
+      clearTimeout(timeout);
+      if (requestRef.current === controller) setIsThinking(false);
     }
   };
 
@@ -436,43 +553,38 @@ export default function IndraWorkspace() {
     } catch { /* clipboard unavailable */ }
   };
 
-  const newChat = () => {
-    setMessages([]);
-    setActiveModelUrl(null);
-    setIsChassisAssembly(false);
-    setIs3DFullscreen(false);
-    setOpenCite(null);
-    textareaRef.current?.focus();
-  };
-
   const renderTextWithCitations = (msg: Message) => {
-    const { text, citations } = msg;
-    if (!citations?.length) return <p className="whitespace-pre-wrap">{text}</p>;
-    const parts = text.split(/\[CITE:([^\]]+)\]/g);
-    const active = openCite?.msg === msg.id ? citations.find((c) => c.rule_id === openCite.rule) : undefined;
+    const find = (value: string) => {
+      const k = value.toLowerCase();
+      return msg.citations?.find((c) => c.rule_id?.toLowerCase() === k || c.section?.toLowerCase() === k);
+    };
+    const active = openCite?.msg === msg.id ? find(openCite.key) : undefined;
+
+    const cite: RenderCite = (value, key) => {
+      if (!find(value)) return <span key={key}>[{value}]</span>; // no source to show
+      const isOpen = openCite?.msg === msg.id && openCite.key === value;
+      return (
+        <button
+          key={key}
+          onClick={() => setOpenCite(isOpen ? null : { msg: msg.id, key: value })}
+          aria-expanded={isOpen}
+          aria-label={value}
+          className="indra-focus mx-0.5 px-1.5 rounded-md text-[12px] font-medium align-baseline transition-colors"
+          style={{ background: isOpen ? T.accent : "#E8F0FC", color: isOpen ? "#fff" : T.accent }}
+        >
+          {value}
+        </button>
+      );
+    };
+
     return (
       <>
-        <p className="whitespace-pre-wrap">
-          {parts.map((part, i) => {
-            if (i % 2 === 0) return <span key={i}>{part}</span>;
-            const isOpen = openCite?.msg === msg.id && openCite.rule === part;
-            return (
-              <button
-                key={i}
-                onClick={() => setOpenCite(isOpen ? null : { msg: msg.id, rule: part })}
-                aria-expanded={isOpen}
-                aria-label={`Rule ${part}`}
-                className="indra-focus mx-0.5 px-1.5 rounded-md text-[12px] font-medium align-baseline transition-colors"
-                style={{ background: isOpen ? T.accent : "#E8F0FC", color: isOpen ? "#fff" : T.accent }}
-              >
-                {part}
-              </button>
-            );
-          })}
-        </p>
+        <div className="break-words">{renderRich(msg.text, cite)}</div>
         {active && (
           <div className="indra-pop mt-3 rounded-xl px-4 py-3 text-[14px] leading-relaxed" style={{ background: T.fill, color: T.ink }}>
-            <div className="font-medium mb-1" style={{ color: T.mute }}>Rule {active.rule_id}</div>
+            <div className="font-medium mb-1" style={{ color: T.mute }}>
+              {active.rule_id ? `Rule ${active.rule_id}` : `Section: ${active.section}`}
+            </div>
             {active.content}
           </div>
         )}
@@ -483,20 +595,19 @@ export default function IndraWorkspace() {
   const hasViewer = !!activeModelUrl;
   const splitView = hasViewer && !is3DFullscreen;
   const partLabel = (p: string) => {
-    const found = CHASSIS_SUBSYSTEMS.find((s) => s.name === p);
+    const found = moduleParts.find((s) => s.name === p);
     return found ? found.label : p.replace(/_mat$/gi, "").replace(/_/g, " ").trim();
   };
 
-  // Active description for the bottom glass panel (dynamically updates as user clicks subsystem pills)
-  const activeChassisDescription = (() => {
-    if (!isChassisAssembly) return activeModelMetadata?.description;
+  const activeAssemblyDescription = (() => {
+    if (!isMultiPartAssembly) return activeModelMetadata?.description;
     if (isolatedParts.length === 1) {
-      return CHASSIS_SUBSYSTEMS.find((s) => s.name === isolatedParts[0])?.description ?? CHASSIS_FULL_DESCRIPTION;
+      return moduleParts.find((s) => s.name === isolatedParts[0])?.description || currentModule.assemblyDescription;
     }
     if (isolatedParts.length > 1) {
-      return `Comparing ${isolatedParts.length} selected chassis subsystems in original CAD colors against translucent blue context.`;
+      return `Comparing ${isolatedParts.length} selected components in original CAD colors against translucent blue context.`;
     }
-    return CHASSIS_FULL_DESCRIPTION;
+    return currentModule.assemblyDescription;
   })();
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -559,19 +670,46 @@ export default function IndraWorkspace() {
           </div>
         )}
 
-        <header className="shrink-0 h-14 flex items-center justify-between px-5 indra-glass sticky top-0 z-10" style={{ borderBottom: `1px solid ${T.line}` }}>
-          <h1 className="text-[17px] font-semibold tracking-[0.06em]">INDRA</h1>
+        <header className="shrink-0 h-14 flex items-center justify-between gap-2 px-3 sm:px-5 indra-glass sticky top-0 z-10" style={{ borderBottom: `1px solid ${T.line}` }}>
+          <div className="flex items-center gap-2 sm:gap-3">
+            <h1 className="text-[17px] font-semibold tracking-[0.06em]">INDRA</h1>
+            <div role="tablist" aria-label="Knowledge module" className="flex p-0.5 rounded-full" style={{ background: T.fill }}>
+              {MODULES.map((mod) => {
+                const active = mod.id === activeModuleId;
+                return (
+                  <button
+                    key={mod.id}
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => switchModule(mod.id)}
+                    className="indra-btn whitespace-nowrap px-2 sm:px-3 h-7 rounded-full text-[12px] font-medium transition-all"
+                    style={
+                      active
+                        ? { background: "#fff", color: T.ink, boxShadow: "0 1px 3px rgba(0,0,0,.10)" }
+                        : { color: T.mute }
+                    }
+                  >
+                    {mod.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => openChassisViewer()}
-              className="indra-btn flex items-center gap-1.5 h-9 px-3.5 rounded-full text-[13px] font-medium transition-colors hover:bg-black/5"
-              style={{ background: T.fill, color: T.ink }}
-            >
-              <Box size={15} style={{ color: T.accent }} /> 3D Chassis
-            </button>
+            {moduleParts.length > 0 && (
+              <button
+                onClick={() => openAssemblyViewer()}
+                aria-label={currentModule.viewerButtonLabel}
+                className="indra-btn flex items-center gap-1.5 h-9 px-3.5 rounded-full text-[13px] font-medium transition-colors hover:bg-black/5"
+                style={{ background: T.fill, color: T.ink }}
+              >
+                <Box size={15} style={{ color: T.accent }} /> <span className="hidden sm:inline">{currentModule.viewerButtonLabel}</span>
+              </button>
+            )}
             {messages.length > 0 && (
-              <button onClick={newChat} className="indra-btn flex items-center gap-1.5 h-9 px-3 rounded-full text-[14px] font-medium transition-colors hover:bg-black/5" style={{ color: T.accent }}>
-                <Plus size={16} /> New chat
+              <button onClick={newChat} aria-label="New chat" className="indra-btn flex items-center gap-1.5 h-9 px-3 rounded-full text-[14px] font-medium transition-colors hover:bg-black/5" style={{ color: T.accent }}>
+                <Plus size={16} /> <span className="hidden sm:inline">New chat</span>
               </button>
             )}
           </div>
@@ -584,16 +722,18 @@ export default function IndraWorkspace() {
                 <h2 className="text-[64px] md:text-[104px] leading-none font-semibold tracking-[-0.02em]">
                   INDRA
                 </h2>
-                <p className="mt-5 text-[17px] md:text-[19px] leading-relaxed max-w-[420px]" style={{ color: T.mute }}>
-                  Every rulebook question, answered with the rule and the part.
+                <p className="mt-5 text-[17px] md:text-[19px] leading-relaxed max-w-[440px]" style={{ color: T.mute }}>
+                  {currentModule.subtitle}
                 </p>
-                <button
-                  onClick={() => openChassisViewer()}
-                  className="indra-btn mt-6 flex items-center gap-2 px-5 py-2.5 rounded-full text-[14px] font-medium text-white shadow-sm transition-transform active:scale-[0.98]"
-                  style={{ background: T.accent }}
-                >
-                  <Box size={16} /> Explore 3D Chassis Assembly
-                </button>
+                {moduleParts.length > 0 && (
+                  <button
+                    onClick={() => openAssemblyViewer()}
+                    className="indra-btn mt-6 flex items-center gap-2 px-5 py-2.5 rounded-full text-[14px] font-medium text-white shadow-sm transition-transform active:scale-[0.98]"
+                    style={{ background: T.accent }}
+                  >
+                    <Box size={16} /> {currentModule.heroButtonLabel}
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-8">
@@ -625,7 +765,11 @@ export default function IndraWorkspace() {
 
                         {msg.model_url && (
                           <button
-                            onClick={() => handle3DModelLoad(msg.model_url!, msg.model_metadata, msg.highlight_meshes, msg.context_meshes)}
+                            onClick={() =>
+                              msg.focus_parts
+                                ? openAssemblyViewer(msg.focus_parts)
+                                : handle3DModelLoad(msg.model_url!, msg.model_metadata, msg.highlight_meshes, msg.context_meshes)
+                            }
                             className="indra-btn mt-4 w-full sm:w-auto flex items-center gap-3 pl-3 pr-5 py-2.5 rounded-2xl text-left transition-colors hover:bg-[#E8E8ED]"
                             style={{ background: T.fill }}
                           >
@@ -655,11 +799,11 @@ export default function IndraWorkspace() {
                 ))}
 
                 {isThinking && (
-                  <div className="flex items-center gap-1.5 h-6" role="status" aria-label="Searching the rulebook">
+                  <div className="flex items-center gap-1.5 h-6" role="status" aria-label={currentModule.thinkingText}>
                     {[0, 1, 2].map((i) => (
                       <span key={i} className="indra-dot w-2 h-2 rounded-full" style={{ background: T.mute, animation: `indraDot 1.2s ${i * 0.15}s infinite` }} />
                     ))}
-                    <span className="ml-2 text-[14px]" style={{ color: T.mute }}>Searching the rulebook</span>
+                    <span className="ml-2 text-[14px]" style={{ color: T.mute }}>{currentModule.thinkingText}</span>
                   </div>
                 )}
                 <div ref={bottomRef} />
@@ -686,7 +830,7 @@ export default function IndraWorkspace() {
                     sendMessage(input);
                   }
                 }}
-                placeholder="Ask about a rule (e.g., Side impact structure T.3.15)"
+                placeholder={currentModule.placeholder}
                 aria-label="Message"
                 className="flex-1 resize-none bg-transparent py-2 text-[16px] leading-6 focus:outline-none placeholder:text-[#6E6E73]"
               />
@@ -716,7 +860,7 @@ export default function IndraWorkspace() {
         >
           <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-between p-4" style={{ paddingTop: "max(1rem, env(safe-area-inset-top))" }}>
             <button
-              onClick={() => { setActiveModelUrl(null); setIsChassisAssembly(false); }}
+              onClick={() => { setActiveModelUrl(null); setIsMultiPartAssembly(false); }}
               aria-label="Close 3D viewer"
               className="indra-btn indra-glass w-10 h-10 rounded-full flex items-center justify-center shadow-sm transition-colors hover:bg-white"
             >
@@ -732,11 +876,17 @@ export default function IndraWorkspace() {
           </div>
 
           <div className="relative flex-1 w-full h-full">
-            {isChassisAssembly ? (
-              // Render all 9 chassis GLBs aligned at identical coordinates; layer 0 drives camera orbit
-              <ChassisViewer parts={CHASSIS_SUBSYSTEMS} selected={isolatedParts} mode={isolationMode} handles={chassisViewerRefs} />
+            {isMultiPartAssembly ? (
+              <ChassisViewer
+                key={`${activeModuleId}-${viewerKey}`}
+                parts={moduleParts}
+                selected={isolatedParts}
+                mode={isolationMode}
+                handles={assemblyViewerRefs}
+              />
             ) : (
               <model-viewer
+                key={viewerKey}
                 ref={modelViewerRef}
                 src={activeModelUrl}
                 alt={activeModelMetadata?.name ?? "3D model"}
@@ -754,7 +904,7 @@ export default function IndraWorkspace() {
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none" role="status">
               <div className="indra-glass flex items-center gap-2 px-4 py-2 rounded-full text-[14px] shadow-sm">
                 <Loader2 size={16} className="animate-spin" />
-                {isChassisAssembly ? `Loading chassis assembly (${loadedChassisCount}/9)` : "Loading model"}
+                Loading model
               </div>
             </div>
           )}
@@ -768,7 +918,7 @@ export default function IndraWorkspace() {
                   className="indra-btn w-full flex items-center justify-between px-5 py-3.5 rounded-[26px] text-left"
                 >
                   <span className="text-[16px] font-semibold tracking-tight truncate">
-                    {isChassisAssembly && isolatedParts.length === 1
+                    {isMultiPartAssembly && isolatedParts.length === 1
                       ? partLabel(isolatedParts[0])
                       : activeModelMetadata.name}
                   </span>
@@ -777,9 +927,9 @@ export default function IndraWorkspace() {
 
                 {showPanel && (
                   <div className="px-5 pb-4">
-                    {activeChassisDescription && (
+                    {activeAssemblyDescription && (
                       <p className="mb-3 text-[13px] leading-relaxed" style={{ color: T.mute }}>
-                        {activeChassisDescription}
+                        {activeAssemblyDescription}
                       </p>
                     )}
 
@@ -830,8 +980,8 @@ export default function IndraWorkspace() {
                         <button
                           aria-label="Zoom out"
                           onClick={() => {
-                            if (isChassisAssembly) {
-                              CHASSIS_SUBSYSTEMS.forEach((p) => chassisViewerRefs.current[p.name]?.zoom(-1));
+                            if (isMultiPartAssembly && moduleParts[0]) {
+                              assemblyViewerRefs.current[moduleParts[0].name]?.zoom(-1);
                             } else {
                               modelViewerRef.current?.zoom(-1);
                             }
@@ -843,8 +993,8 @@ export default function IndraWorkspace() {
                         <button
                           aria-label="Zoom in"
                           onClick={() => {
-                            if (isChassisAssembly) {
-                              CHASSIS_SUBSYSTEMS.forEach((p) => chassisViewerRefs.current[p.name]?.zoom(1));
+                            if (isMultiPartAssembly && moduleParts[0]) {
+                              assemblyViewerRefs.current[moduleParts[0].name]?.zoom(1);
                             } else {
                               modelViewerRef.current?.zoom(1);
                             }
@@ -855,13 +1005,7 @@ export default function IndraWorkspace() {
                         </button>
                         <button
                           aria-label="Reset view"
-                          onClick={() => {
-                            if (isChassisAssembly) {
-                              CHASSIS_SUBSYSTEMS.forEach((p) => chassisViewerRefs.current[p.name]?.resetTurntableRotation());
-                            } else {
-                              modelViewerRef.current?.resetTurntableRotation();
-                            }
-                          }}
+                          onClick={() => setViewerKey((k) => k + 1)}
                           className="indra-btn p-2 rounded-full transition-colors hover:bg-black/5"
                         >
                           <RotateCw size={17} />
