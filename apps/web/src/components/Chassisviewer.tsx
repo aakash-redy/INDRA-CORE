@@ -119,6 +119,8 @@ export default function ChassisViewer({ parts, selected, mode, handles }: Props)
         model.traverse((o: any) => { if (o.isMesh) o.userData.original = o.material; });
         models.current.set(part.name, model);
         group.add(model);
+        const box = new THREE.Box3().setFromObject(model);
+        console.log(part.name, "center:", box.getCenter(new THREE.Vector3()), "size:", box.getSize(new THREE.Vector3()));
         setLoaded((n) => n + 1);
       } catch (e) {
         console.error(part.name, e);
