@@ -739,32 +739,35 @@ app.get('/health', (_req: Request, res: Response): void => {
   });
 });
 
-app.get('/admin/cache', generalLimiter, requireAuth, (_req: Request, res: Response): void => {
-  const now = Date.now();
-  let active = 0, expired = 0;
-  for (const entry of semanticCache.values()) {
-    entry.expiresAt > now ? active++ : expired++;
-  }
-  res.json({
-    total_entries: semanticCache.size,
-    active,
-    expired,
-    max_entries: CONFIG.CACHE_MAX_ENTRIES,
-  });
-});
-app.post('/admin/cache/invalidate', generalLimiter, requireAuth, (req: Request, res: Response): void => {
-  const domain = typeof req.body?.domain === 'string' ? req.body.domain : undefined;
-  const removed = invalidateCache(domain);
-  logger.info('Cache invalidated by admin', { domain: domain ?? 'ALL', removed });
-  res.json({ message: `Invalidated ${removed} cache entries${domain ? ` for domain "${domain}"` : ' (all domains)'}.`, removed });
-});
+// DISABLED: public app has no login
+// app.get('/admin/cache', generalLimiter, requireAuth, (_req: Request, res: Response): void => {
+//   const now = Date.now();
+//   let active = 0, expired = 0;
+//   for (const entry of semanticCache.values()) {
+//     entry.expiresAt > now ? active++ : expired++;
+//   }
+//   res.json({
+//     total_entries: semanticCache.size,
+//     active,
+//     expired,
+//     max_entries: CONFIG.CACHE_MAX_ENTRIES,
+//   });
+// });
+// DISABLED: public app has no login
+// app.post('/admin/cache/invalidate', generalLimiter, requireAuth, (req: Request, res: Response): void => {
+//   const domain = typeof req.body?.domain === 'string' ? req.body.domain : undefined;
+//   const removed = invalidateCache(domain);
+//   logger.info('Cache invalidated by admin', { domain: domain ?? 'ALL', removed });
+//   res.json({ message: `Invalidated ${removed} cache entries${domain ? ` for domain "${domain}"` : ' (all domains)'}.`, removed });
+// });
 
-app.post('/admin/cache/clear', generalLimiter, requireAuth, (_req: Request, res: Response): void => {
-  const cleared = semanticCache.size;
-  semanticCache.clear();
-  logger.info('Cache cleared by admin', { cleared });
-  res.json({ message: `Cleared ${cleared} cache entries.` });
-});
+// DISABLED: public app has no login
+// app.post('/admin/cache/clear', generalLimiter, requireAuth, (_req: Request, res: Response): void => {
+//   const cleared = semanticCache.size;
+//   semanticCache.clear();
+//   logger.info('Cache cleared by admin', { cleared });
+//   res.json({ message: `Cleared ${cleared} cache entries.` });
+// });
 
 async function compressRelevantEvidence(
   query: string,
@@ -1148,64 +1151,65 @@ function isValidLearnedPair(question: string, answer: string): { ok: boolean; re
   return { ok: true };
 }
 
-app.post('/feedback', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
-  const authReq   = req as AuthenticatedRequest;
-  const requestId = authReq.requestId;
-  const userId    = authReq.user?.id;
-
-  const { question, answer, domain, rating } = req.body as {
-    question: unknown; answer: unknown; domain: unknown; rating: unknown;
-  };
-
-  if (
-    typeof question !== 'string' || question.trim().length < 2 || question.length > 1000 ||
-    typeof answer   !== 'string' || answer.trim().length < 2   || answer.length > 5000   ||
-    typeof domain   !== 'string' ||
-    !['good', 'bad'].includes(rating as string)
-  ) {
-    res.status(400).json({ error: 'Invalid payload. Check field types and ensure lengths are within limits.', code: 'INVALID_INPUT' });
-    return;
-  }
-
-  const sanitizedDomain = domain.trim();
-  if (!VALID_DOMAINS.includes(sanitizedDomain as ValidDomain)) {
-    res.status(400).json({ error: 'Invalid domain.', code: 'INVALID_DOMAIN' });
-    return;
-  }
-
-  try {
-    const trimmedQuestion = question.trim();
-    const trimmedAnswer   = answer.trim();
-    const dbTasks: Promise<void>[] = [];
-
-    if (rating === 'good') {
-      const check = isValidLearnedPair(trimmedQuestion, trimmedAnswer);
-      if (!check.ok) {
-        logger.warn('[FEEDBACK] Rejected learned pair', { requestId, userId, reason: check.reason });
-        res.status(400).json({ error: `Cannot save learned pair: ${check.reason}.`, code: 'INVALID_LEARNED_PAIR' });
-        return;
-      }
-      dbTasks.push(saveLearnedPair(trimmedQuestion, trimmedAnswer, sanitizedDomain, 'user_feedback'));
-      logger.info('Learned pair saved from feedback', { requestId, userId, question: trimmedQuestion.slice(0, 60) });
-    }
-
-    dbTasks.push(saveLog({
-      request_id: requestId,
-      user_id:    userId,
-      type:       'feedback',
-      question:   trimmedQuestion,
-      domain:     sanitizedDomain,
-      rating,
-      created_at: new Date().toISOString(),
-    }));
-
-    await Promise.all(dbTasks);
-    res.json({ message: rating === 'good' ? 'Answer learned — thanks for the signal!' : 'Feedback noted. We will work to improve.' });
-  } catch (err) {
-    logger.error('Feedback save error', err, { requestId });
-    res.status(500).json({ error: 'Failed to save feedback.', code: 'INTERNAL_ERROR' });
-  }
-});
+// DISABLED: public app has no login
+// app.post('/feedback', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+//   const authReq   = req as AuthenticatedRequest;
+//   const requestId = authReq.requestId;
+//   const userId    = authReq.user?.id;
+//
+//   const { question, answer, domain, rating } = req.body as {
+//     question: unknown; answer: unknown; domain: unknown; rating: unknown;
+//   };
+//
+//   if (
+//     typeof question !== 'string' || question.trim().length < 2 || question.length > 1000 ||
+//     typeof answer   !== 'string' || answer.trim().length < 2   || answer.length > 5000   ||
+//     typeof domain   !== 'string' ||
+//     !['good', 'bad'].includes(rating as string)
+//   ) {
+//     res.status(400).json({ error: 'Invalid payload. Check field types and ensure lengths are within limits.', code: 'INVALID_INPUT' });
+//     return;
+//   }
+//
+//   const sanitizedDomain = domain.trim();
+//   if (!VALID_DOMAINS.includes(sanitizedDomain as ValidDomain)) {
+//     res.status(400).json({ error: 'Invalid domain.', code: 'INVALID_DOMAIN' });
+//     return;
+//   }
+//
+//   try {
+//     const trimmedQuestion = question.trim();
+//     const trimmedAnswer   = answer.trim();
+//     const dbTasks: Promise<void>[] = [];
+//
+//     if (rating === 'good') {
+//       const check = isValidLearnedPair(trimmedQuestion, trimmedAnswer);
+//       if (!check.ok) {
+//         logger.warn('[FEEDBACK] Rejected learned pair', { requestId, userId, reason: check.reason });
+//         res.status(400).json({ error: `Cannot save learned pair: ${check.reason}.`, code: 'INVALID_LEARNED_PAIR' });
+//         return;
+//       }
+//       dbTasks.push(saveLearnedPair(trimmedQuestion, trimmedAnswer, sanitizedDomain, 'user_feedback'));
+//       logger.info('Learned pair saved from feedback', { requestId, userId, question: trimmedQuestion.slice(0, 60) });
+//     }
+//
+//     dbTasks.push(saveLog({
+//       request_id: requestId,
+//       user_id:    userId,
+//       type:       'feedback',
+//       question:   trimmedQuestion,
+//       domain:     sanitizedDomain,
+//       rating,
+//       created_at: new Date().toISOString(),
+//     }));
+//
+//     await Promise.all(dbTasks);
+//     res.json({ message: rating === 'good' ? 'Answer learned — thanks for the signal!' : 'Feedback noted. We will work to improve.' });
+//   } catch (err) {
+//     logger.error('Feedback save error', err, { requestId });
+//     res.status(500).json({ error: 'Failed to save feedback.', code: 'INTERNAL_ERROR' });
+//   }
+// });
 
 // ── 3D Model gallery ─────────────────────────────────────────────────────────
 app.get('/models', generalLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
@@ -1355,6 +1359,233 @@ ${context}`;
   } catch (err) {
     logger.error('Quiz generation error', err);
     res.status(500).json({ error: 'Failed to generate quiz questions.', code: 'INTERNAL_ERROR' });
+  }
+});
+
+// ============================================================================
+// ── LEARNING MODULES — POST /ask_module/:moduleId
+// ============================================================================
+
+interface LearningModule {
+  title: string;
+  persona: string;
+  modelUrl?: string | null;
+}
+
+const MODULE_REGISTRY: Readonly<Record<string, LearningModule>> = {
+  ppe: {
+    title: 'Reciprocating Piston-Propeller Aircraft Engine',
+    persona: 'an aviation powerplant instructor explaining reciprocating aircraft engines clearly from first principles',
+    modelUrl: null,
+  },
+};
+
+interface ModuleChunkRow {
+  id: number;
+  section: string | null;
+  content: string;
+  similarity: number;
+}
+
+interface ModuleCadRow {
+  model_id: string;
+  model_name: string;
+  model_category: string;
+  model_url: string;
+  component_name: string;
+  highlight_meshes: string[] | null;
+  context_meshes: string[] | null;
+  similarity: number;
+}
+
+interface ModuleCadPayload {
+  model_url: string | null;
+  model_metadata: { name: string; category: string; tags: string[] } | null;
+  highlight_meshes: string[];
+  context_meshes: string[];
+  cad_nodes: never[];
+}
+
+function buildModuleCadPayload(cadRows: ModuleCadRow[], fallbackUrl?: string | null): ModuleCadPayload {
+  if (cadRows.length === 0) {
+    return {
+      model_url: fallbackUrl ?? null,
+      model_metadata: null,
+      highlight_meshes: [],
+      context_meshes: [],
+      cad_nodes: [],
+    };
+  }
+
+  const top = cadRows[0];
+  // Merge highlights if multiple matched components belong to the same 3D assembly
+  const sameModel = cadRows.filter(r => r.model_id === top.model_id);
+  const highlightMeshes = [...new Set(sameModel.flatMap(r => r.highlight_meshes ?? []))];
+  const contextMeshes = [...new Set(sameModel.flatMap(r => r.context_meshes ?? []))]
+    .filter(mesh => !highlightMeshes.includes(mesh));
+
+  return {
+    model_url: top.model_url,
+    model_metadata: {
+      name: top.model_name,
+      category: top.model_category,
+      tags: sameModel.map(r => r.component_name),
+    },
+    highlight_meshes: highlightMeshes,
+    context_meshes: contextMeshes,
+    cad_nodes: [],
+  };
+}
+
+function buildModulePrompt(mod: LearningModule, context: string, query: string): string {
+  return `You are ${mod.persona}. You are teaching the module "${mod.title}".
+
+HOW TO ANSWER:
+- Answer only what the student asked, building up from first principles in plain language.
+- Base factual claims on the MODULE CONTEXT below.
+- Cite inline as [Section: name] right after the claim it supports. Only use section names that appear as headers in the context. Never invent one.
+- If the context does not cover the question, or only covers part of it, say so plainly. Do not present outside knowledge as module content.
+
+MODULE CONTEXT:
+${context}
+
+STUDENT QUESTION:
+${query}`;
+}
+
+app.post('/ask_module/:moduleId', askLimiter, requireAuth, async (req: Request, res: Response): Promise<void> => {
+  const { requestId } = req as AuthenticatedRequest;
+  const moduleId = String(req.params.moduleId);
+
+  // Own-property check so ids like "constructor" or "__proto__" don't resolve
+  if (!Object.prototype.hasOwnProperty.call(MODULE_REGISTRY, moduleId)) {
+    res.status(404).json({ error: 'Unknown learning module.', code: 'UNKNOWN_MODULE' });
+    return;
+  }
+  const mod = MODULE_REGISTRY[moduleId];
+
+  const message: unknown = (req.body as { message?: unknown } | undefined)?.message;
+  if (!message || typeof message !== 'string') {
+    res.status(400).json({ error: 'Invalid query: message must be a non-empty string.', code: 'INVALID_INPUT' });
+    return;
+  }
+  const trimmed = message.trim();
+  if (trimmed.length < CONFIG.MIN_MESSAGE_LENGTH) {
+    res.status(400).json({ error: `Query too short. Minimum ${CONFIG.MIN_MESSAGE_LENGTH} characters.`, code: 'QUERY_TOO_SHORT' });
+    return;
+  }
+  if (trimmed.length > CONFIG.MAX_MESSAGE_LENGTH) {
+    res.status(400).json({ error: `Query too long. Maximum ${CONFIG.MAX_MESSAGE_LENGTH} characters.`, code: 'QUERY_TOO_LONG' });
+    return;
+  }
+  if (detectInjection(trimmed)) {
+    logger.warn('[SECURITY] Prompt injection attempt detected', { requestId, query: trimmed.slice(0, 100) });
+    res.status(400).json({ error: 'Query contains disallowed patterns.', code: 'INJECTION_DETECTED' });
+    return;
+  }
+
+  const cacheDomain = `module:${moduleId}`;
+
+  try {
+    const queryEmbedding = await embedQuery(trimmed);
+
+    const cacheHit = findCacheHit(queryEmbedding, cacheDomain, []);
+    if (cacheHit) {
+      logger.info('Cache hit', { requestId, moduleId });
+      res.json({ ...cacheHit, _cache: 'hit' });
+      return;
+    }
+
+    const [chunkRes, cadRes] = await Promise.all([
+      supabase.rpc('match_module_chunks', {
+        target_module_id: moduleId,
+        query_text: trimmed,
+        query_embedding: queryEmbedding,
+        match_count: 6,
+      }),
+      supabase.rpc('match_module_cad', {
+        target_module_id: moduleId,
+        query_embedding: queryEmbedding,
+        match_threshold: 0.65,
+        match_count: 3,
+      }),
+    ]);
+
+    // A failed text search is a server error, not "no match". A failed CAD search only loses the 3D layer.
+    if (chunkRes.error) throw new Error(`match_module_chunks failed: ${chunkRes.error.message}`);
+    if (cadRes.error) logger.error('match_module_cad RPC error', cadRes.error, { requestId, moduleId });
+
+    const modelPayload = buildModuleCadPayload((cadRes.data ?? []) as ModuleCadRow[], mod.modelUrl);
+
+    const chunks: RuleChunk[] = ((chunkRes.data ?? []) as ModuleChunkRow[]).map(r => {
+      const label = r.section || `chunk-${r.id}`;
+      return { rule_id: label, section: label, content: r.content, similarity: r.similarity };
+    });
+
+    const logBase = {
+      request_id: requestId,
+      query: trimmed,
+      domain: cacheDomain,
+      intent: classifyIntent(trimmed),
+    };
+
+    if (chunks.length === 0) {
+      res.json({
+        answer: `**No matching material found in the ${mod.title} module.**\n\nTry rephrasing with a specific component or process name.`,
+        module_id: moduleId,
+        citations: [],
+        code: 'NO_MATCH',
+        ...modelPayload,
+      });
+      void saveLog({ ...logBase, result: 'no_match', created_at: new Date().toISOString() });
+      return;
+    }
+
+    const topChunks = (await rerankChunks(trimmed, chunks)).slice(0, 5);
+    const context = topChunks.map(c => `[Section: ${c.rule_id}]\n${c.content}`).join('\n\n');
+    const answer = await generate(buildModulePrompt(mod, context, trimmed), false, 0.5);
+
+    const responsePayload = {
+      answer,
+      module_id: moduleId,
+      citations: topChunks.map(c => ({ section: c.rule_id, content: c.content, similarity: c.similarity })),
+      ...modelPayload,
+    };
+
+    // Don't cache an empty answer, or a response whose 3D layer failed
+    const cacheable = answer.trim().length > 0 && !cadRes.error;
+    if (cacheable) writeCache(queryEmbedding, cacheDomain, [], responsePayload);
+    res.json(responsePayload);
+
+    void saveLog({
+      ...logBase,
+      result: 'success',
+      model_found: !!modelPayload.model_url,
+      model_name: modelPayload.model_metadata?.name ?? null,
+      citations_count: topChunks.length,
+      cad_nodes_count: 0,
+      highlight_meshes_count: modelPayload.highlight_meshes.length,
+      context_meshes_count: modelPayload.context_meshes.length,
+      cache_written: cacheable,
+      created_at: new Date().toISOString(),
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const isTimeout =
+      msg.startsWith('TIMEOUT:') || msg.includes('EMBED_TIMEOUT') ||
+      (error instanceof Error && error.name === 'AbortError'); // callOpenRouter's own timeout
+
+    logger.error('Error in /ask_module', error, { requestId, moduleId });
+
+    if (msg.includes('EMBED_EXHAUSTED')) {
+      res.status(503).json({ error: 'Service temporarily unavailable — please try again in a moment.', code: 'EMBED_EXHAUSTED' });
+    } else if (msg.includes('QUOTA_EXHAUSTED')) {
+      res.status(503).json({ error: 'All AI capacity is temporarily at quota limit. Please try again in a minute.', code: 'QUOTA_EXHAUSTED' });
+    } else if (isTimeout) {
+      res.status(504).json({ error: 'The AI took too long to respond. Please try again.', code: 'TIMEOUT' });
+    } else {
+      res.status(500).json({ error: 'The server encountered an error. Please try again.', code: 'INTERNAL_ERROR' });
+    }
   }
 });
 
