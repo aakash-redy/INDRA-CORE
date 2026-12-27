@@ -121,6 +121,12 @@ export default function ChassisViewer({ parts, selected, mode, handles }: Props)
         group.add(model);
         const box = new THREE.Box3().setFromObject(model);
         console.log(part.name, "center:", box.getCenter(new THREE.Vector3()), "size:", box.getSize(new THREE.Vector3()));
+        const PART_OFFSETS: Record<string, [number, number, number]> = {
+  crank_shaft: [-0.036, -1.489, 0.203],
+};
+
+const offset = PART_OFFSETS[part.name];
+if (offset) model.position.set(...offset);
         setLoaded((n) => n + 1);
       } catch (e) {
         console.error(part.name, e);
