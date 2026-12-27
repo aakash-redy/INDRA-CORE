@@ -8,7 +8,14 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 const env = (import.meta as any).env;
 const supabase = createClient(env.VITE_SUPABASE_URL, env.VITE_SUPABASE_ANON_KEY);
 
-export async function loadChassisParts() {
+export interface AssemblyPart {
+  name: string;
+  label: string;
+  model_url: string;
+  description: string;
+}
+
+export async function loadChassisParts(): Promise<AssemblyPart[]> {
   const { data, error } = await supabase
     .from("fb_models")
     .select("name,file_url,description")
@@ -18,7 +25,21 @@ export async function loadChassisParts() {
     name: row.name,
     label: row.name.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()),
     model_url: row.file_url,
-    description: row.description,
+    description: row.description ?? "",
+  }));
+}
+
+export async function loadModuleParts(moduleId: string): Promise<AssemblyPart[]> {
+  const { data, error } = await supabase
+    .from("module_cad_components")
+    .select("component_name,model_url,description")
+    .eq("module_id", moduleId);
+  if (error) console.error("module_cad_components:", error.message);
+  return (data ?? []).map((row) => ({
+    name: row.component_name,
+    label: row.component_name.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase()),
+    model_url: row.model_url,
+    description: row.description ?? "",
   }));
 }
 
